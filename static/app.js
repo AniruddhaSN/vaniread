@@ -3,8 +3,7 @@
 const state = {
   user: null,
   authConfig: null,
-  authMethod: "email", // email | phone
-  pendingIdentifier: "",
+  authPanel: "login", // login | register | reset
   resendTimer: null,
   resendLeft: 0,
   languages: [],
@@ -70,7 +69,7 @@ async function parseJsonSafe(res, fallbackMsg) {
 async function apiFetch(url, options = {}) {
   const res = await fetch(url, { credentials: "same-origin", ...options });
   if (res.status === 401 && !url.startsWith("/api/auth/")) {
-    showAuthView("Your session ended. Please verify again to continue.");
+    showAuthView("Your session ended. Please sign in again to continue.");
     throw new Error("Please sign in to continue.");
   }
   return res;
@@ -107,48 +106,39 @@ function applyTheme(theme) {
   });
 }
 
-/* ---------- Auth Gate & OTP Flow ---------- */
-function setAuthMethod(method) {
-  state.authMethod = method;
-  const isEmail = method === "email";
-  $("auth-tab-email").classList.toggle("active", isEmail);
-  $("auth-tab-email").setAttribute("aria-selected", String(isEmail));
-  $("auth-tab-phone").classList.toggle("active", !isEmail);
-  $("auth-tab-phone").setAttribute("aria-selected", String(!isEmail));
-  $("auth-email-group").hidden = !isEmail;
-  $("auth-phone-group").hidden = isEmail;
+/* ---------- Auth Gate: Login ID + Password + Fast2SMS OTP ---------- */
+function setAuthPanel(panel) {
+  state.authPanel = panel;
+  $("auth-mode-tabs").hidden = panel === "reset";
+  $("auth-tab-login").classList.toggle("active", panel === "login");
+  $("auth-tab-login").setAttribute("aria-selected", String(panel === "login"));
+  $("auth-tab-register").classList.toggle("active", panel === "register");
+  $("auth-tab-register").setAttribute("aria-selected", String(panel === "register"));
+
+  $("auth-panel-login").hidden = panel !== "login";
+  $("auth-panel-register").hidden = panel !== "register";
+  $("auth-panel-reset").hidden = panel !== "reset";
   setAuthError("");
-  updateAuthConfigNotice();
+  updateFast2SmsHints();
 }
 
-function updateAuthConfigNotice() {
-  const notice = $("auth-config-notice");
+function updateFast2SmsHints() {
   const cfg = state.authConfig;
-  if (!cfg) {
-    notice.hidden = true;
-    return;
-  }
-  if (cfg.email_configured && cfg.sms_configured) {
-    notice.hidden = true;
-    return;
-  }
-  if (cfg.allow_demo_otp) {
-    notice.hidden = false;
-    notice.textContent = "Preview mode is active: if real email/SMS isn't connected yet, your 6-digit code will appear right on screen.";
-    return;
-  }
-  if (state.authMethod === "email" && !cfg.email_configured) {
-    notice.hidden = false;
-    notice.textContent = cfg.sms_configured
-      ? "Email codes aren't set up yet. Please switch to Mobile Number to sign in."
-      : "Verification sender isn't connected yet. The app owner needs to add Email (Resend/SMTP) or SMS (Fast2SMS/Twilio) keys in Render.";
-  } else if (state.authMethod === "phone" && !cfg.sms_configured) {
-    notice.hidden = false;
-    notice.textContent = cfg.email_configured
-      ? "SMS codes aren't set up yet. Please switch to Email to sign in."
-      : "Verification sender isn't connected yet. The app owner needs to add SMS (Fast2SMS/Twilio) or Email (Resend/SMTP) keys in Render.";
+  const regHint = $("reg-fast2sms-hint");
+  const resetNotice = $("reset-fast2sms-notice");
+  if (!cfg) return;
+
+  if (cfg.fast2sms_configured) {
+    regHint.textContent = "Add your 10-digit Indian number and tap Send OTP to verify via Fast2SMS.";
+    resetNotice.hidden = true;
+  } else if (cfg.allow_demo_otp) {
+    regHint.textContent = "Preview mode: Fast2SMS OTP will display on screen for testing.";
+    resetNotice.hidden = false;
+    resetNotice.textContent = "Preview mode is active: OTP will appear on screen until FAST2SMS_API_KEY is added.";
   } else {
-    notice.hidden = true;
+    regHint.textContent = "Optional: Fast2SMS OTP sending activates once FAST2SMS_API_KEY is added in Render.";
+    resetNotice.hidden = false;
+    resetNotice.textContent = "Fast2SMS isn't connected yet. Add FAST2SMS_API_KEY in Render Environment to enable SMS OTP password resets.";
   }
 }
 
@@ -167,22 +157,22 @@ function showAuthView(message = "") {
   $("open-history-btn").hidden = true;
   $("user-pill-btn").hidden = true;
 
-  $("auth-step-request").hidden = false;
-  $("auth-step-verify").hidden = true;
-  $("demo-otp-box").hidden = true;
-  $("otp-code-input").value = "";
+  setAuthPanel("login");
   setAuthError(message);
-  updateAuthConfigNotice();
 }
 
 function showSignedInApp(user) {
   state.user = user;
-  const label = user.display_name || user.identifier_masked || "Account";
+  const label = user.display_name || user.login_id || "Account";
   const initial = (label.replace(/[^a-zA-Z0-9]/g, "")[0] || "U").toUpperCase();
+  const subParts = [`ID: ${user.login_id}`];
+  if (user.phone_masked) {
+    subParts.push(`${user.phone_masked}${user.phone_verified ? " ✓" : ""}`);
+  }
   $("user-avatar").textContent = initial;
   $("user-pill-name").textContent = label;
   $("drawer-user-name").textContent = label;
-  $("drawer-user-id").textContent = user.identifier_masked || user.identifier;
+  $("drawer-user-id").textContent = subParts.join(" · ");
 
   $("auth-view").hidden = true;
   $("studio-view").hidden = false;
@@ -195,108 +185,157 @@ function showSignedInApp(user) {
   loadHistory();
 }
 
-function startResendCountdown(seconds) {
-  clearInterval(state.resendTimer);
-  state.resendLeft = seconds;
-  const btn = $("resend-otp-btn");
-  const render = () => {
-    if (state.resendLeft <= 0) {
+function startBtnCountdown(btn, seconds, defaultLabel) {
+  let left = seconds;
+  btn.disabled = true;
+  btn.textContent = `${left}s`;
+  const timer = setInterval(() => {
+    left -= 1;
+    if (left <= 0) {
+      clearInterval(timer);
       btn.disabled = false;
-      btn.textContent = "Resend code";
-      clearInterval(state.resendTimer);
+      btn.textContent = defaultLabel;
     } else {
-      btn.disabled = true;
-      btn.textContent = `Resend in ${state.resendLeft}s`;
-      state.resendLeft -= 1;
+      btn.textContent = `${left}s`;
     }
-  };
-  render();
-  state.resendTimer = setInterval(render, 1000);
+  }, 1000);
 }
 
-async function handleSendOtp() {
+async function handleLogin() {
   setAuthError("");
-  const raw = state.authMethod === "email"
-    ? $("auth-email-input").value.trim()
-    : $("auth-phone-input").value.trim();
-
-  if (!raw) {
-    setAuthError(state.authMethod === "email" ? "Please enter your email address." : "Please enter your mobile number.");
+  const loginId = $("login-id-input").value.trim();
+  const password = $("login-password-input").value;
+  if (!loginId || !password) {
+    setAuthError("Please enter both your Login ID and password.");
     return;
   }
-
-  const btn = $("send-otp-btn");
+  const btn = $("login-submit-btn");
   btn.disabled = true;
-  btn.textContent = "Sending code…";
+  btn.textContent = "Signing in…";
   try {
-    const res = await fetch("/api/auth/send-otp", {
+    const res = await fetch("/api/auth/login", {
       method: "POST",
       credentials: "same-origin",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ identifier: raw, type: state.authMethod }),
+      body: JSON.stringify({ login_id: loginId, password }),
     });
-    const data = await parseJsonSafe(res, "Could not send verification code.");
-    if (!res.ok) throw new Error(data.detail || "Could not send verification code.");
-
-    state.pendingIdentifier = data.identifier;
-    $("auth-step-request").hidden = true;
-    $("auth-step-verify").hidden = false;
-
-    const where = data.type === "email" ? "email" : "mobile number";
-    $("verify-sent-text").textContent = data.delivery_mode === "demo"
-      ? `Enter the 6-digit code below to verify your ${where} (${data.identifier_masked}).`
-      : `We sent a 6-digit verification code to your ${where} (${data.identifier_masked}).`;
-
-    if (data.demo_code) {
-      $("demo-otp-value").textContent = data.demo_code;
-      $("demo-otp-box").hidden = false;
-    } else {
-      $("demo-otp-box").hidden = true;
-    }
-
-    startResendCountdown(data.cooldown_seconds || 45);
-    setTimeout(() => $("otp-code-input").focus(), 40);
-  } catch (err) {
-    setAuthError(err.message);
-  } finally {
-    btn.disabled = false;
-    btn.textContent = "Send Verification Code";
-  }
-}
-
-async function handleVerifyOtp() {
-  setAuthError("");
-  const code = $("otp-code-input").value.replace(/\D/g, "");
-  if (code.length !== 6) {
-    setAuthError("Please enter the 6-digit verification code.");
-    return;
-  }
-  const btn = $("verify-otp-btn");
-  btn.disabled = true;
-  btn.textContent = "Verifying…";
-  try {
-    const res = await fetch("/api/auth/verify-otp", {
-      method: "POST",
-      credentials: "same-origin",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        identifier: state.pendingIdentifier,
-        type: state.authMethod,
-        code,
-        display_name: $("auth-name-input").value.trim(),
-      }),
-    });
-    const data = await parseJsonSafe(res, "Verification failed.");
-    if (!res.ok) throw new Error(data.detail || "Verification failed.");
-
-    clearInterval(state.resendTimer);
-    showToast("Verified! Welcome to VaniRead.");
+    const data = await parseJsonSafe(res, "Could not sign in.");
+    if (!res.ok) throw new Error(data.detail || "Invalid Login ID or password.");
+    showToast(`Welcome back, ${data.user.display_name}!`);
     showSignedInApp(data.user);
   } catch (err) {
     setAuthError(err.message);
   } finally {
     btn.disabled = false;
-    btn.textContent = "Verify & Open VaniRead";
+    btn.textContent = "Sign In";
+  }
+}
+
+async function handleSendFast2SmsOtp(phoneInputId, btnId, otpGroupId, demoBoxId, demoValId, purpose) {
+  setAuthError("");
+  const phone = $(phoneInputId).value.trim();
+  if (!phone) {
+    setAuthError("Please enter your 10-digit Indian mobile number first.");
+    return;
+  }
+  const btn = $(btnId);
+  btn.disabled = true;
+  btn.textContent = "Sending…";
+  try {
+    const res = await fetch("/api/auth/phone/send-otp", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ phone, purpose }),
+    });
+    const data = await parseJsonSafe(res, "Could not send Fast2SMS OTP.");
+    if (!res.ok) throw new Error(data.detail || "Could not send Fast2SMS OTP.");
+
+    $(otpGroupId).hidden = false;
+    if (data.demo_code) {
+      $(demoValId).textContent = data.demo_code;
+      $(demoBoxId).hidden = false;
+    } else {
+      $(demoBoxId).hidden = true;
+      showToast(`OTP sent via Fast2SMS to ${data.phone_masked}`);
+    }
+    startBtnCountdown(btn, data.cooldown_seconds || 45, "Resend OTP");
+  } catch (err) {
+    setAuthError(err.message);
+    btn.disabled = false;
+    btn.textContent = "Send OTP";
+  }
+}
+
+async function handleRegister() {
+  setAuthError("");
+  const loginId = $("reg-id-input").value.trim();
+  const displayName = $("reg-name-input").value.trim();
+  const password = $("reg-password-input").value;
+  const confirm = $("reg-password-confirm").value;
+  const phone = $("reg-phone-input").value.trim();
+  const otpCode = $("reg-otp-input").value.trim();
+
+  if (!loginId) return setAuthError("Please choose a Login ID.");
+  if (password.length < 6) return setAuthError("Password must be at least 6 characters.");
+  if (password !== confirm) return setAuthError("Passwords do not match.");
+
+  const btn = $("reg-submit-btn");
+  btn.disabled = true;
+  btn.textContent = "Creating account…";
+  try {
+    const res = await fetch("/api/auth/register", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        login_id: loginId,
+        password,
+        display_name: displayName,
+        phone,
+        otp_code: otpCode,
+      }),
+    });
+    const data = await parseJsonSafe(res, "Could not create account.");
+    if (!res.ok) throw new Error(data.detail || "Could not create account.");
+    showToast("Account created! Welcome to VaniRead.");
+    showSignedInApp(data.user);
+  } catch (err) {
+    setAuthError(err.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Create Account & Sign In";
+  }
+}
+
+async function handleResetPassword() {
+  setAuthError("");
+  const phone = $("reset-phone-input").value.trim();
+  const otpCode = $("reset-otp-input").value.replace(/\D/g, "");
+  const newPassword = $("reset-new-password").value;
+  if (!phone) return setAuthError("Please enter your registered mobile number.");
+  if (otpCode.length !== 6) return setAuthError("Please enter the 6-digit Fast2SMS OTP.");
+  if (newPassword.length < 6) return setAuthError("New password must be at least 6 characters.");
+
+  const btn = $("reset-submit-btn");
+  btn.disabled = true;
+  btn.textContent = "Resetting…";
+  try {
+    const res = await fetch("/api/auth/reset-password", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ phone, otp_code: otpCode, new_password: newPassword }),
+    });
+    const data = await parseJsonSafe(res, "Could not reset password.");
+    if (!res.ok) throw new Error(data.detail || "Could not reset password.");
+    showToast("Password updated! You are signed in.");
+    showSignedInApp(data.user);
+  } catch (err) {
+    setAuthError(err.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Reset Password & Sign In";
   }
 }
 
@@ -304,7 +343,7 @@ async function handleLogout() {
   try {
     await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin" });
   } catch {
-    // ignore network issues on logout
+    // ignore
   }
   state.doc = null;
   state.result = null;
@@ -330,7 +369,7 @@ async function bootstrapAuth() {
       }
     }
   } catch {
-    // fall through to auth gate
+    // fall through
   }
   showAuthView("");
 }
@@ -1046,22 +1085,39 @@ function init() {
     btn.addEventListener("click", () => applyTheme(btn.dataset.themeChoice));
   });
 
-  // Auth events
-  $("auth-tab-email").addEventListener("click", () => setAuthMethod("email"));
-  $("auth-tab-phone").addEventListener("click", () => setAuthMethod("phone"));
-  $("send-otp-btn").addEventListener("click", handleSendOtp);
-  $("verify-otp-btn").addEventListener("click", handleVerifyOtp);
-  $("resend-otp-btn").addEventListener("click", handleSendOtp);
-  $("change-identifier-btn").addEventListener("click", () => {
-    clearInterval(state.resendTimer);
-    $("auth-step-verify").hidden = true;
-    $("auth-step-request").hidden = false;
-    $("demo-otp-box").hidden = true;
-    setAuthError("");
+  // Auth events (Login ID + Password + Fast2SMS OTP)
+  $("auth-tab-login").addEventListener("click", () => setAuthPanel("login"));
+  $("auth-tab-register").addEventListener("click", () => setAuthPanel("register"));
+  $("open-reset-btn").addEventListener("click", () => setAuthPanel("reset"));
+  $("back-to-login-btn").addEventListener("click", () => setAuthPanel("login"));
+
+  $("login-submit-btn").addEventListener("click", handleLogin);
+  $("login-id-input").addEventListener("keydown", (e) => { if (e.key === "Enter") handleLogin(); });
+  $("login-password-input").addEventListener("keydown", (e) => { if (e.key === "Enter") handleLogin(); });
+
+  $("reg-submit-btn").addEventListener("click", handleRegister);
+  $("reg-password-confirm").addEventListener("keydown", (e) => { if (e.key === "Enter") handleRegister(); });
+  $("reg-send-otp-btn").addEventListener("click", () =>
+    handleSendFast2SmsOtp("reg-phone-input", "reg-send-otp-btn", "reg-otp-group", "reg-demo-otp-box", "reg-demo-otp-value", "verify")
+  );
+
+  $("reset-send-otp-btn").addEventListener("click", () =>
+    handleSendFast2SmsOtp("reset-phone-input", "reset-send-otp-btn", "reset-step2", "reset-demo-otp-box", "reset-demo-otp-value", "reset")
+  );
+  $("reset-submit-btn").addEventListener("click", handleResetPassword);
+  $("reset-new-password").addEventListener("keydown", (e) => { if (e.key === "Enter") handleResetPassword(); });
+
+  document.querySelectorAll(".pw-toggle").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const inp = $(btn.dataset.pwTarget);
+      if (!inp) return;
+      const show = inp.type === "password";
+      inp.type = show ? "text" : "password";
+      btn.textContent = show ? "Hide" : "Show";
+      btn.setAttribute("aria-label", show ? "Hide password" : "Show password");
+    });
   });
-  $("auth-email-input").addEventListener("keydown", (e) => { if (e.key === "Enter") handleSendOtp(); });
-  $("auth-phone-input").addEventListener("keydown", (e) => { if (e.key === "Enter") handleSendOtp(); });
-  $("otp-code-input").addEventListener("keydown", (e) => { if (e.key === "Enter") handleVerifyOtp(); });
+
   $("logout-btn").addEventListener("click", handleLogout);
   $("user-pill-btn").addEventListener("click", openDrawer);
 

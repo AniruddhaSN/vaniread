@@ -95,16 +95,28 @@ def _should_translate(src_code: str, target_info: dict[str, Any], user_wants_tra
 
 # ---------- Request Models ----------
 
-class SendOtpRequest(BaseModel):
-    identifier: str = Field(min_length=3, max_length=160)
-    type: str = Field(default="email")  # "email" | "phone"
-
-
-class VerifyOtpRequest(BaseModel):
-    identifier: str = Field(min_length=3, max_length=160)
-    type: str = Field(default="email")
-    code: str = Field(min_length=6, max_length=6)
+class RegisterRequest(BaseModel):
+    login_id: str = Field(min_length=3, max_length=80)
+    password: str = Field(min_length=6, max_length=128)
     display_name: str = Field(default="", max_length=60)
+    phone: str = Field(default="", max_length=20)
+    otp_code: str = Field(default="", max_length=10)
+
+
+class LoginRequest(BaseModel):
+    login_id: str = Field(min_length=3, max_length=80)
+    password: str = Field(min_length=1, max_length=128)
+
+
+class PhoneOtpRequest(BaseModel):
+    phone: str = Field(min_length=10, max_length=20)
+    purpose: str = Field(default="verify")  # "verify" | "reset"
+
+
+class ResetPasswordRequest(BaseModel):
+    phone: str = Field(min_length=10, max_length=20)
+    otp_code: str = Field(min_length=6, max_length=6)
+    new_password: str = Field(min_length=6, max_length=128)
 
 
 class ProfileUpdateRequest(BaseModel):
@@ -142,96 +154,119 @@ async def list_languages() -> JSONResponse:
     return JSONResponse({"languages": LANGUAGES})
 
 
-# ---------- Authentication Endpoints ----------
+# ---------- Authentication Endpoints (Login ID + Password + Fast2SMS) ----------
 
 @app.get("/api/auth/config")
 async def auth_config() -> JSONResponse:
-    caps = auth.get_delivery_capabilities()
-    return JSONResponse(caps)
+    return JSONResponse(auth.get_fast2sms_status())
 
 
-@app.post("/api/auth/send-otp")
-async def send_otp(req: SendOtpRequest, request: Request) -> JSONResponse:
-    identifier, id_type = auth.normalize_identifier(req.identifier, req.type)
+@app.post("/api/auth/phone/send-otp")
+async def phone_send_otp(req: PhoneOtpRequest, request: Request) -> JSONResponse:
+    phone_e164 = auth.normalize_indian_phone(req.phone)
+    purpose = (req.purpose or "verify").strip().lower()
+    if purpose == "reset":
+        existing = db.get_user_by_phone(phone_e164)
+        if not existing:
+            raise HTTPException(
+                status_code=404,
+                detail="No account is linked to this mobile number yet. Please create an account or sign in with your Login ID.",
+            )
+
     client_ip = auth.get_client_ip(request)
-    auth.check_otp_rate_limit(identifier, client_ip)
+    auth.check_otp_rate_limit(phone_e164, client_ip)
 
     code = auth.generate_otp_code()
-    delivery = await asyncio.to_thread(auth.deliver_otp, identifier, id_type, code)
-
-    code_hash = auth.hash_otp(identifier, code)
-    db.store_otp(identifier, id_type, code_hash, client_ip, time.time() + auth.OTP_TTL_SECONDS)
+    delivery = await asyncio.to_thread(auth.send_fast2sms_otp, phone_e164, code)
+    db.store_otp(phone_e164, "phone", auth.hash_otp(phone_e164, code), client_ip, time.time() + auth.OTP_TTL_SECONDS)
 
     return JSONResponse(
         {
             "ok": True,
-            "identifier": identifier,
-            "identifier_masked": auth.mask_identifier(identifier, id_type),
-            "type": id_type,
+            "phone": phone_e164,
+            "phone_masked": auth.mask_phone(phone_e164),
             "delivery_mode": delivery["mode"],
             "cooldown_seconds": auth.OTP_COOLDOWN_SECONDS,
-            "expires_in_seconds": auth.OTP_TTL_SECONDS,
-            # Returned ONLY when ALLOW_DEMO_OTP=true and no real email/SMS provider is configured
             "demo_code": delivery.get("demo_code"),
         }
     )
 
 
-@app.post("/api/auth/verify-otp")
-async def verify_otp(req: VerifyOtpRequest, request: Request, response: Response) -> JSONResponse:
-    identifier, id_type = auth.normalize_identifier(req.identifier, req.type)
-    code = re.sub(r"\D", "", req.code or "")
-    if len(code) != 6:
-        raise HTTPException(status_code=400, detail="Please enter the 6-digit verification code.")
+@app.post("/api/auth/register")
+async def register(req: RegisterRequest, request: Request) -> JSONResponse:
+    login_id = auth.normalize_login_id(req.login_id)
+    if db.get_user_by_login_id(login_id):
+        raise HTTPException(status_code=409, detail="That Login ID is already taken. Please sign in or choose a different one.")
 
-    record = db.get_latest_active_otp(identifier)
-    if not record:
-        raise HTTPException(status_code=400, detail="No active verification code found. Please request a new code.")
+    phone_e164 = ""
+    phone_verified = False
+    if req.phone.strip():
+        phone_e164 = auth.normalize_indian_phone(req.phone)
+        if req.otp_code.strip():
+            auth.verify_stored_otp(phone_e164, req.otp_code)
+            phone_verified = True
 
-    if time.time() > float(record["expires_at"]):
-        db.mark_otp_used(int(record["id"]))
-        raise HTTPException(status_code=400, detail="This verification code has expired. Please request a new one.")
-
-    if int(record["attempts"]) >= auth.OTP_MAX_ATTEMPTS:
-        db.mark_otp_used(int(record["id"]))
-        raise HTTPException(status_code=429, detail="Too many wrong attempts. Please request a new verification code.")
-
-    expected_hash = record["code_hash"]
-    actual_hash = auth.hash_otp(identifier, code)
-    if not hmac.compare_digest(expected_hash, actual_hash):
-        attempts_after = int(record["attempts"]) + 1
-        invalidate = attempts_after >= auth.OTP_MAX_ATTEMPTS
-        db.increment_otp_attempts(int(record["id"]), invalidate=invalidate)
-        remaining = max(0, auth.OTP_MAX_ATTEMPTS - attempts_after)
-        msg = (
-            "Wrong code. Too many attempts — please request a new code."
-            if invalidate
-            else f"Incorrect verification code. {remaining} attempt{'s' if remaining != 1 else ''} left."
-        )
-        raise HTTPException(status_code=400, detail=msg)
-
-    db.mark_otp_used(int(record["id"]))
-    user = db.upsert_user(
-        user_id_if_new=uuid.uuid4().hex[:16],
-        identifier=identifier,
-        identifier_type=id_type,
+    pw_hash = await asyncio.to_thread(auth.hash_password, req.password)
+    user = db.create_user(
+        user_id=uuid.uuid4().hex[:16],
+        identifier=login_id,
+        password_hash=pw_hash,
         display_name=req.display_name.strip(),
+        phone=phone_e164,
+        phone_verified=phone_verified,
     )
     raw_token = secrets.token_urlsafe(32)
     db.create_session(auth.hash_token(raw_token), user["id"], time.time() + auth.SESSION_TTL_SECONDS)
 
-    out = JSONResponse(
-        {
-            "ok": True,
-            "user": {
-                "id": user["id"],
-                "identifier": user["identifier"],
-                "identifier_masked": auth.mask_identifier(user["identifier"], user["identifier_type"]),
-                "identifier_type": user["identifier_type"],
-                "display_name": user["display_name"],
-            },
-        }
-    )
+    out = JSONResponse({"ok": True, "user": auth.public_user_dict(user)})
+    auth.set_session_cookie(out, raw_token, request)
+    return out
+
+
+@app.post("/api/auth/login")
+async def login(req: LoginRequest, request: Request) -> JSONResponse:
+    raw_id = (req.login_id or "").strip()
+    user = db.get_user_by_login_id(raw_id.lower())
+    if not user:
+        # Also allow signing in with registered Indian mobile number
+        try:
+            phone_e164 = auth.normalize_indian_phone(raw_id)
+            user = db.get_user_by_phone(phone_e164)
+        except HTTPException:
+            user = None
+
+    if not user or not user.get("password_hash"):
+        raise HTTPException(status_code=401, detail="Invalid Login ID or password.")
+
+    ok = await asyncio.to_thread(auth.verify_password, req.password, user["password_hash"])
+    if not ok:
+        raise HTTPException(status_code=401, detail="Invalid Login ID or password.")
+
+    db.touch_user_login(user["id"])
+    raw_token = secrets.token_urlsafe(32)
+    db.create_session(auth.hash_token(raw_token), user["id"], time.time() + auth.SESSION_TTL_SECONDS)
+
+    out = JSONResponse({"ok": True, "user": auth.public_user_dict(user)})
+    auth.set_session_cookie(out, raw_token, request)
+    return out
+
+
+@app.post("/api/auth/reset-password")
+async def reset_password(req: ResetPasswordRequest, request: Request) -> JSONResponse:
+    phone_e164 = auth.normalize_indian_phone(req.phone)
+    user = db.get_user_by_phone(phone_e164)
+    if not user:
+        raise HTTPException(status_code=404, detail="No account is linked to this mobile number.")
+
+    auth.verify_stored_otp(phone_e164, req.otp_code)
+    new_hash = await asyncio.to_thread(auth.hash_password, req.new_password)
+    db.update_user_password(user["id"], new_hash)
+    db.update_user_phone(user["id"], phone_e164, verified=True)
+    db.delete_all_user_sessions(user["id"])
+
+    raw_token = secrets.token_urlsafe(32)
+    db.create_session(auth.hash_token(raw_token), user["id"], time.time() + auth.SESSION_TTL_SECONDS)
+    out = JSONResponse({"ok": True, "user": auth.public_user_dict(db.get_user_by_login_id(user["identifier"]) or user)})
     auth.set_session_cookie(out, raw_token, request)
     return out
 
@@ -248,17 +283,7 @@ async def auth_update_profile(
     updated = db.update_user_display_name(user["id"], req.display_name.strip())
     if not updated:
         raise HTTPException(status_code=404, detail="Account not found.")
-    return JSONResponse(
-        {
-            "user": {
-                "id": updated["id"],
-                "identifier": updated["identifier"],
-                "identifier_masked": auth.mask_identifier(updated["identifier"], updated["identifier_type"]),
-                "identifier_type": updated["identifier_type"],
-                "display_name": updated["display_name"],
-            }
-        }
-    )
+    return JSONResponse({"user": auth.public_user_dict(updated)})
 
 
 @app.post("/api/auth/logout")

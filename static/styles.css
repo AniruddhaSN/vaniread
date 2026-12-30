@@ -1623,3 +1623,47 @@ html, body {
     padding: 24px 18px;
   }
 }
+
+.password-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.password-wrap .text-input {
+  padding-right: 60px;
+}
+
+.pw-toggle {
+  position: absolute;
+  right: 8px;
+  background: none;
+  border: none;
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 0.76rem;
+  font-weight: 600;
+  padding: 5px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.pw-toggle:hover {
+  color: var(--text);
+  background: var(--surface-subtle);
+}
+
+.phone-otp-inline {
+  display: flex;
+  gap: 8px;
+  align-items: stretch;
+}
+
+.phone-otp-inline .text-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.auth-center-link {
+  justify-content: center;
+}

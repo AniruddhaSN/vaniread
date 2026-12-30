@@ -10,26 +10,7 @@ services:
     envVars:
       - key: SESSION_SECRET
         generateValue: true
-      - key: ALLOW_DEMO_OTP
-        value: "false"
-      # Configure at least one Email provider (Resend OR SMTP) and/or SMS provider (Fast2SMS OR Twilio):
-      - key: RESEND_API_KEY
-        sync: false
-      - key: EMAIL_FROM
-        sync: false
-      - key: SMTP_HOST
-        sync: false
-      - key: SMTP_PORT
-        value: "587"
-      - key: SMTP_USER
-        sync: false
-      - key: SMTP_PASSWORD
-        sync: false
       - key: FAST2SMS_API_KEY
         sync: false
-      - key: TWILIO_ACCOUNT_SID
-        sync: false
-      - key: TWILIO_AUTH_TOKEN
-        sync: false
-      - key: TWILIO_FROM_NUMBER
-        sync: false
+      - key: ALLOW_DEMO_OTP
+        value: "false"
