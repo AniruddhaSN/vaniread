@@ -5,9 +5,15 @@ const state = {
   authPanel: "login", // login | register
   languages: [],
   doc: null,
+  analysis: null,
+  convMode: "separate", // separate | full
+  selectedSectionIds: new Set(),
   targetLang: "kn",
   speed: 1.0,
   result: null,
+  playlist: [],
+  playlistIdx: 0,
+  zipUrl: null,
   displayMode: "translated",
   fontSizeRem: 1.32,
   autoScroll: true,
@@ -391,6 +397,94 @@ function updateTranslateBanner() {
   }
 }
 
+function getAllAnalysisSections() {
+  if (!state.analysis) return [];
+  return [...(state.analysis.sections || []), ...(state.analysis.ignored_sections || [])];
+}
+
+function getCheckedSections() {
+  return getAllAnalysisSections().filter((s) => state.selectedSectionIds.has(s.id));
+}
+
+function setConvMode(mode) {
+  state.convMode = mode === "full" ? "full" : "separate";
+  $("mode-separate-btn").classList.toggle("active", state.convMode === "separate");
+  $("mode-separate-btn").setAttribute("aria-checked", String(state.convMode === "separate"));
+  $("mode-full-btn").classList.toggle("active", state.convMode === "full");
+  $("mode-full-btn").setAttribute("aria-checked", String(state.convMode === "full"));
+  updateConvertButton();
+}
+
+function renderSectionList(containerId, items) {
+  const wrap = $(containerId);
+  wrap.innerHTML = "";
+  for (const sec of items) {
+    const checked = state.selectedSectionIds.has(sec.id);
+    const label = document.createElement("label");
+    label.className = `section-item ${checked ? "is-checked" : ""}`;
+    const meta = [sec.page_label, `${sec.word_count} words`, `~${fmtTime(sec.est_seconds)}`].filter(Boolean).join(" · ");
+    label.innerHTML = `
+      <input type="checkbox" data-sec-id="${escapeHtml(sec.id)}" ${checked ? "checked" : ""} />
+      <div class="section-item-body">
+        <div class="section-item-title">${escapeHtml(sec.title)}</div>
+        <div class="section-item-meta">${escapeHtml(meta)}</div>
+        <div class="section-item-preview">${escapeHtml(sec.preview)}</div>
+      </div>
+    `;
+    const cb = label.querySelector("input");
+    cb.addEventListener("change", () => {
+      if (cb.checked) state.selectedSectionIds.add(sec.id);
+      else state.selectedSectionIds.delete(sec.id);
+      label.classList.toggle("is-checked", cb.checked);
+      updateSectionCountLabel();
+      updateConvertButton();
+    });
+    wrap.appendChild(label);
+  }
+}
+
+function updateSectionCountLabel() {
+  const count = getCheckedSections().length;
+  const totalWords = getCheckedSections().reduce((acc, s) => acc + (s.word_count || 0), 0);
+  $("section-count-label").textContent = `${count} selected · ${totalWords.toLocaleString()} words`;
+}
+
+function renderAnalysis(analysis) {
+  state.analysis = analysis || null;
+  const panel = $("analysis-panel");
+  if (!analysis || (!analysis.sections?.length && !analysis.ignored_sections?.length)) {
+    panel.hidden = true;
+    $("page-range-row").hidden = !(state.doc && state.doc.page_count > 1);
+    return;
+  }
+
+  panel.hidden = false;
+  $("page-range-row").hidden = true;
+  $("analysis-engine-badge").textContent = analysis.engine_label || "Smart Auto-Analysis";
+  $("analysis-type-chip").textContent = analysis.doc_type_label || "Topics";
+  $("analysis-summary").textContent = analysis.summary || "";
+  $("mode-separate-title").textContent = analysis.doc_type === "qa"
+    ? "Separate Audio per Q&A"
+    : "Separate Audio per Topic";
+
+  state.selectedSectionIds = new Set((analysis.sections || []).map((s) => s.id));
+  renderSectionList("section-list", analysis.sections || []);
+
+  const ignored = analysis.ignored_sections || [];
+  const ignDetails = $("ignored-details");
+  if (ignored.length) {
+    ignDetails.hidden = false;
+    $("ignored-summary").textContent = `Ignored unrelated sections (${ignored.length}) · click to review`;
+    renderSectionList("ignored-list", ignored);
+  } else {
+    ignDetails.hidden = true;
+  }
+
+  setConvMode((analysis.sections || []).length >= 2 ? "separate" : "full");
+  updateSectionCountLabel();
+  updateConvertButton();
+}
+
 function updateConvertButton() {
   const btn = $("convert-btn");
   const label = $("convert-btn-label");
@@ -400,11 +494,27 @@ function updateConvertButton() {
     label.textContent = "Upload a PDF to Convert";
     return;
   }
+
+  const hasAnalysis = Boolean(state.analysis && getAllAnalysisSections().length);
+  const checkedCount = hasAnalysis ? getCheckedSections().length : 1;
+  if (hasAnalysis && checkedCount === 0) {
+    btn.disabled = true;
+    label.textContent = "Select at least 1 topic or Q&A";
+    return;
+  }
+
   btn.disabled = false;
   const doTx = $("translate-checkbox").checked && !($("translate-checkbox").disabled);
   const srcBase = (state.doc.detected_language?.code || "en").split("-")[0].toLowerCase();
   const tgtBase = (lang?.tx_code || lang?.code || "").split("-")[0].toLowerCase();
-  if (doTx && srcBase !== tgtBase) {
+  const willTranslate = doTx && srcBase !== tgtBase;
+
+  if (hasAnalysis && state.convMode === "separate" && checkedCount > 1) {
+    const noun = state.analysis.doc_type === "qa" ? "Q&A" : "Topic";
+    label.textContent = willTranslate
+      ? `Create ${checkedCount} Separate ${lang.name} ${noun} MP3s`
+      : `Create ${checkedCount} Separate ${noun} MP3s`;
+  } else if (willTranslate) {
     label.textContent = `Translate & Convert to ${lang.name} MP3`;
   } else {
     label.textContent = `Convert to ${lang.name} MP3`;
@@ -451,8 +561,8 @@ function showLoadedDoc(doc) {
   toInput.min = 1;
   toInput.max = doc.page_count;
   toInput.value = doc.page_count;
-  $("page-range-row").hidden = doc.page_count <= 1;
 
+  renderAnalysis(doc.analysis || null);
   updateTranslateBanner();
   updateConvertButton();
   showToast(`Loaded "${doc.title}"`);
@@ -460,7 +570,10 @@ function showLoadedDoc(doc) {
 
 function clearLoadedDoc() {
   state.doc = null;
+  state.analysis = null;
+  state.selectedSectionIds = new Set();
   $("doc-ready").hidden = true;
+  $("analysis-panel").hidden = true;
   $("pdf-file-input").value = "";
   const isPdf = $("tab-pdf").classList.contains("active");
   $("panel-pdf").hidden = !isPdf;
@@ -480,7 +593,7 @@ async function handlePdfUpload(file) {
   fd.append("file", file);
   const dropTitle = $("dropzone").querySelector(".dropzone-title");
   const origHtml = dropTitle.innerHTML;
-  dropTitle.textContent = "Reading PDF…";
+  dropTitle.textContent = "Analyzing PDF…";
   try {
     const res = await apiFetch("/api/upload", { method: "POST", body: fd });
     const data = await parseJsonSafe(res, "Could not read PDF.");
@@ -509,6 +622,45 @@ async function handleLoadSample() {
   }
 }
 
+async function handleLoadSampleQa() {
+  setError("");
+  const btn = $("load-sample-qa-btn");
+  btn.disabled = true;
+  try {
+    const res = await apiFetch("/api/sample-qa", { method: "POST" });
+    const data = await parseJsonSafe(res, "Could not load sample Q&A PDF.");
+    if (!res.ok) throw new Error(data.detail || "Could not load sample Q&A PDF.");
+    showLoadedDoc(data);
+  } catch (err) {
+    setError(err.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function handleReanalyze() {
+  if (!state.doc) return;
+  const btn = $("reanalyze-btn");
+  btn.disabled = true;
+  btn.textContent = "Analyzing…";
+  try {
+    const res = await apiFetch("/api/analyze", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ doc_id: state.doc.doc_id }),
+    });
+    const data = await parseJsonSafe(res, "Could not analyze document.");
+    if (!res.ok) throw new Error(data.detail || "Could not analyze document.");
+    renderAnalysis(data.analysis);
+    showToast("Analysis refreshed.");
+  } catch (err) {
+    setError(err.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Re-analyze";
+  }
+}
+
 async function handleUseText() {
   const title = $("paste-title").value.trim() || "Pasted Text";
   const text = $("paste-body").value.trim();
@@ -531,10 +683,18 @@ async function handleUseText() {
   }
 }
 
-/* ---------- Conversion Job ---------- */
+/* ---------- Conversion Job (Full OR Separate Topic / Q&A MP3s) ---------- */
 async function startConversion() {
   if (!state.doc) return;
   setError("");
+
+  const hasAnalysis = Boolean(state.analysis && getAllAnalysisSections().length);
+  const selectedSections = hasAnalysis ? getCheckedSections() : [];
+  if (hasAnalysis && !selectedSections.length) {
+    setError("Please select at least one topic or question to convert.");
+    return;
+  }
+
   const btn = $("convert-btn");
   btn.disabled = true;
   $("progress-panel").hidden = false;
@@ -550,6 +710,10 @@ async function startConversion() {
     page_from: parseInt($("page-from").value, 10) || 1,
     page_to: parseInt($("page-to").value, 10) || state.doc.page_count,
     translate: $("translate-checkbox").checked && !$("translate-checkbox").disabled,
+    mode: hasAnalysis ? state.convMode : "full",
+    sections: hasAnalysis
+      ? selectedSections.map((s) => ({ title: s.title, paragraphs: s.paragraphs }))
+      : null,
   };
 
   try {
@@ -586,7 +750,8 @@ function pollJob(jobId) {
         $("progress-panel").hidden = true;
         updateConvertButton();
         loadHistory();
-        openReader(job.result);
+        const tracks = job.tracks && job.tracks.length ? job.tracks : [job.result];
+        openReader(job.result, tracks, job.zip_url || null);
       } else if (job.status === "error") {
         clearInterval(state.pollTimer);
         $("progress-panel").hidden = true;
@@ -604,8 +769,53 @@ function pollJob(jobId) {
   state.pollTimer = setInterval(check, 650);
 }
 
-/* ---------- Reader View & Synced Word Highlighting ---------- */
-function openReader(result) {
+/* ---------- Reader View, Playlist Bar & Synced Word Highlighting ---------- */
+function renderPlaylistBar() {
+  const bar = $("playlist-bar");
+  const tracks = state.playlist || [];
+  if (tracks.length <= 1) {
+    bar.hidden = true;
+    return;
+  }
+  bar.hidden = false;
+  $("playlist-status").textContent = `Audio ${state.playlistIdx + 1} of ${tracks.length}`;
+  $("prev-track-btn").disabled = state.playlistIdx <= 0;
+  $("next-track-btn").disabled = state.playlistIdx >= tracks.length - 1;
+  if (state.zipUrl) {
+    $("download-all-zip").hidden = false;
+    $("download-all-zip").href = state.zipUrl;
+  } else {
+    $("download-all-zip").hidden = true;
+  }
+
+  const chips = $("playlist-chips");
+  chips.innerHTML = "";
+  tracks.forEach((tr, idx) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `playlist-chip ${idx === state.playlistIdx ? "active" : ""}`;
+    btn.textContent = `${idx + 1}. ${tr.title}`;
+    btn.title = tr.title;
+    btn.addEventListener("click", () => {
+      state.playlistIdx = idx;
+      openReader(tracks[idx], tracks, state.zipUrl, true);
+    });
+    chips.appendChild(btn);
+  });
+}
+
+function openReader(result, tracks = null, zipUrl = null, keepScroll = false) {
+  if (tracks && tracks.length) {
+    state.playlist = tracks;
+    const foundIdx = tracks.findIndex((t) => t.job_id === result.job_id);
+    state.playlistIdx = foundIdx >= 0 ? foundIdx : 0;
+    state.zipUrl = zipUrl || result.zip_url || null;
+  } else {
+    state.playlist = [result];
+    state.playlistIdx = 0;
+    state.zipUrl = result.zip_url || null;
+  }
+
   state.result = result;
   state.activeWordIdx = -1;
   $("studio-view").hidden = true;
@@ -634,6 +844,7 @@ function openReader(result) {
     state.displayMode = "translated";
   }
   updateDisplayModeButtons();
+  renderPlaylistBar();
   renderReadingSheet();
 
   const audio = $("audio-el");
@@ -646,9 +857,11 @@ function openReader(result) {
   $("seek-slider").value = 0;
   setPlayingUI(false);
 
-  window.scrollTo({ top: 0, behavior: "smooth" });
+  if (!keepScroll) {
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }
   if (result.truncated) {
-    showToast("Converted the first 6,000 words. Use page ranges for later chapters.", 5000);
+    showToast("Converted the first 6,000 words of this track.", 5000);
   }
 }
 
@@ -998,6 +1211,38 @@ function init() {
   $("tab-text").addEventListener("click", () => setInputTab("text"));
   $("change-doc-btn").addEventListener("click", clearLoadedDoc);
   $("load-sample-btn").addEventListener("click", handleLoadSample);
+  $("load-sample-qa-btn").addEventListener("click", handleLoadSampleQa);
+  $("reanalyze-btn").addEventListener("click", handleReanalyze);
+  $("mode-separate-btn").addEventListener("click", () => setConvMode("separate"));
+  $("mode-full-btn").addEventListener("click", () => setConvMode("full"));
+  $("select-all-sections-btn").addEventListener("click", () => {
+    if (!state.analysis) return;
+    state.selectedSectionIds = new Set((state.analysis.sections || []).map((s) => s.id));
+    renderSectionList("section-list", state.analysis.sections || []);
+    renderSectionList("ignored-list", state.analysis.ignored_sections || []);
+    updateSectionCountLabel();
+    updateConvertButton();
+  });
+  $("clear-all-sections-btn").addEventListener("click", () => {
+    if (!state.analysis) return;
+    state.selectedSectionIds = new Set();
+    renderSectionList("section-list", state.analysis.sections || []);
+    renderSectionList("ignored-list", state.analysis.ignored_sections || []);
+    updateSectionCountLabel();
+    updateConvertButton();
+  });
+  $("prev-track-btn").addEventListener("click", () => {
+    if (state.playlistIdx > 0) {
+      state.playlistIdx -= 1;
+      openReader(state.playlist[state.playlistIdx], state.playlist, state.zipUrl, true);
+    }
+  });
+  $("next-track-btn").addEventListener("click", () => {
+    if (state.playlistIdx < state.playlist.length - 1) {
+      state.playlistIdx += 1;
+      openReader(state.playlist[state.playlistIdx], state.playlist, state.zipUrl, true);
+    }
+  });
   $("use-text-btn").addEventListener("click", handleUseText);
 
   // Drag & drop PDF

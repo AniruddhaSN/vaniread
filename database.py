@@ -77,6 +77,9 @@ def init_db(db_path: Path) -> None:
                 result_json TEXT NOT NULL,
                 created_at REAL NOT NULL,
                 updated_at REAL NOT NULL,
+                batch_id TEXT NOT NULL DEFAULT '',
+                track_index INTEGER NOT NULL DEFAULT 0,
+                track_count INTEGER NOT NULL DEFAULT 1,
                 FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
             );
             CREATE INDEX IF NOT EXISTS idx_conv_user_created ON conversions(user_id, created_at DESC);
@@ -112,6 +115,15 @@ def init_db(db_path: Path) -> None:
             cols = {row["name"] for row in conn.execute("PRAGMA table_info(users)").fetchall()}
             if "password_hash" not in cols:
                 conn.execute("ALTER TABLE users ADD COLUMN password_hash TEXT NOT NULL DEFAULT ''")
+
+        conv_cols = {row["name"] for row in conn.execute("PRAGMA table_info(conversions)").fetchall()}
+        if "batch_id" not in conv_cols:
+            conn.execute("ALTER TABLE conversions ADD COLUMN batch_id TEXT NOT NULL DEFAULT ''")
+        if "track_index" not in conv_cols:
+            conn.execute("ALTER TABLE conversions ADD COLUMN track_index INTEGER NOT NULL DEFAULT 0")
+        if "track_count" not in conv_cols:
+            conn.execute("ALTER TABLE conversions ADD COLUMN track_count INTEGER NOT NULL DEFAULT 1")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_conv_batch ON conversions(batch_id, track_index)")
 
 
 def _connect() -> sqlite3.Connection:
@@ -255,8 +267,8 @@ def save_conversion(user_id: str, result: dict[str, Any]) -> None:
                 job_id, user_id, doc_id, title, source_lang_name, target_lang_code,
                 target_lang_name, target_lang_native, was_translated, voice_label,
                 duration, file_size, word_count, download_name, result_json,
-                created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                created_at, updated_at, batch_id, track_index, track_count
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 result["job_id"],
@@ -276,6 +288,9 @@ def save_conversion(user_id: str, result: dict[str, Any]) -> None:
                 json.dumps(result, ensure_ascii=False),
                 result["created_at"],
                 now,
+                result.get("batch_id") or "",
+                int(result.get("track_index") or 0),
+                int(result.get("track_count") or 1),
             ),
         )
 
@@ -286,11 +301,11 @@ def list_user_conversions(user_id: str) -> list[dict[str, Any]]:
             """
             SELECT job_id, title, source_lang_name, target_lang_code, target_lang_name,
                    target_lang_native, was_translated, voice_label, duration, file_size,
-                   word_count, download_name, created_at, updated_at
+                   word_count, download_name, created_at, updated_at, batch_id, track_index, track_count
             FROM conversions
             WHERE user_id = ?
-            ORDER BY created_at DESC
-            LIMIT 100
+            ORDER BY created_at DESC, track_index ASC
+            LIMIT 150
             """,
             (user_id,),
         ).fetchall()
@@ -301,7 +316,31 @@ def list_user_conversions(user_id: str) -> list[dict[str, Any]]:
             item["download_url"] = f"/api/download/{item['job_id']}"
             item["audio_url"] = f"/api/audio/{item['job_id']}"
             item["srt_url"] = f"/api/srt/{item['job_id']}"
+            if item.get("batch_id") and int(item.get("track_count") or 1) > 1:
+                item["zip_url"] = f"/api/batch/{item['batch_id']}/zip"
             out.append(item)
+        return out
+
+
+def list_batch_conversions(batch_id: str, user_id: str) -> list[dict[str, Any]]:
+    if not batch_id:
+        return []
+    with _DB_LOCK, _connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT job_id, title, download_name, duration, file_size, word_count, track_index, track_count, result_json
+            FROM conversions
+            WHERE batch_id = ? AND user_id = ?
+            ORDER BY track_index ASC, created_at ASC
+            """,
+            (batch_id, user_id),
+        ).fetchall()
+        out = []
+        for r in rows:
+            res = json.loads(r["result_json"])
+            res["title"] = r["title"]
+            res["download_name"] = r["download_name"]
+            out.append(res)
         return out
 
 

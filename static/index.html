@@ -163,13 +163,15 @@
             </div>
 
             <div class="sample-row">
-              <span class="sample-label">Want to try right away?</span>
-              <button type="button" class="btn btn-soft" id="load-sample-btn">
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <polygon points="5 3 19 12 5 21 5 3"/>
-                </svg>
-                <span>Load Sample English Story</span>
-              </button>
+              <span class="sample-label">Try a sample right away:</span>
+              <div class="sample-btns">
+                <button type="button" class="btn btn-soft btn-sm" id="load-sample-qa-btn">
+                  <span>Sample Q&amp;A PDF</span>
+                </button>
+                <button type="button" class="btn btn-secondary btn-sm" id="load-sample-btn">
+                  <span>Sample Story</span>
+                </button>
+              </div>
             </div>
           </div>
 
@@ -182,7 +184,7 @@
             <button type="button" class="btn btn-secondary" id="use-text-btn">Use This Text</button>
           </div>
 
-          <!-- Loaded Document Card -->
+          <!-- Loaded Document Card + Smart Analysis -->
           <div class="doc-ready" id="doc-ready" hidden>
             <div class="doc-ready-top">
               <div class="doc-icon" aria-hidden="true">PDF</div>
@@ -194,7 +196,48 @@
             </div>
             <p class="doc-preview" id="doc-preview"></p>
 
-            <div class="page-range-row" id="page-range-row">
+            <!-- Smart Analysis Output Choice -->
+            <div class="analysis-panel" id="analysis-panel" hidden>
+              <div class="analysis-head">
+                <div class="analysis-badges">
+                  <span class="analysis-badge" id="analysis-engine-badge">Smart Auto-Analysis</span>
+                  <span class="analysis-type-chip" id="analysis-type-chip">Topics</span>
+                </div>
+                <button type="button" class="link-btn btn-xs" id="reanalyze-btn" title="Re-run smart analysis">Re-analyze</button>
+              </div>
+              <p class="analysis-summary" id="analysis-summary">Found topics ready for audio.</p>
+
+              <!-- Full PDF vs Separate Topic/Q&A choice -->
+              <div class="mode-choice" role="radiogroup" aria-label="Audio output mode">
+                <button type="button" class="mode-card active" id="mode-separate-btn" data-conv-mode="separate" role="radio" aria-checked="true">
+                  <strong id="mode-separate-title">Separate Audio per Topic</strong>
+                  <span>Creates 1 MP3 for each checked item</span>
+                </button>
+                <button type="button" class="mode-card" id="mode-full-btn" data-conv-mode="full" role="radio" aria-checked="false">
+                  <strong>Full PDF (1 Audio)</strong>
+                  <span>Combines checked items into 1 MP3</span>
+                </button>
+              </div>
+
+              <!-- Topic / Q&A Checklist -->
+              <div class="section-list-head">
+                <span class="section-count-label" id="section-count-label">0 selected</span>
+                <div class="section-bulk-btns">
+                  <button type="button" class="link-btn btn-xs" id="select-all-sections-btn">Select all</button>
+                  <button type="button" class="link-btn btn-xs" id="clear-all-sections-btn">Clear</button>
+                </div>
+              </div>
+              <div class="section-list" id="section-list"></div>
+
+              <!-- Collapsible Ignored Sections (Index, Instructions, etc.) -->
+              <details class="ignored-details" id="ignored-details" hidden>
+                <summary id="ignored-summary">Ignored unrelated sections (0)</summary>
+                <p class="ignored-hint">Auto-skipped index, instructions, or boilerplate. Check any item to include it.</p>
+                <div class="section-list ignored-list" id="ignored-list"></div>
+              </details>
+            </div>
+
+            <div class="page-range-row" id="page-range-row" hidden>
               <span class="range-title">Pages to convert</span>
               <div class="range-inputs">
                 <label class="range-label">From <input type="number" id="page-from" min="1" value="1" class="num-input" /></label>
@@ -342,6 +385,22 @@
       <div class="reader-tip" id="reader-tip">
         <span>Tip: Click any word to jump straight to that moment in the audio. Press <kbd>Space</kbd> to play or pause.</span>
         <span class="voice-chip" id="reader-voice-chip">Neural Voice</span>
+      </div>
+
+      <!-- Multi-track Topic / Q&A Playlist Bar -->
+      <div class="playlist-bar" id="playlist-bar" hidden aria-label="Topic and Q&amp;A audio playlist">
+        <div class="playlist-top">
+          <div class="playlist-label-group">
+            <strong id="playlist-status">Track 1 of 3</strong>
+            <span class="playlist-hint">Separate audio per topic / Q&amp;A</span>
+          </div>
+          <div class="playlist-actions">
+            <button type="button" class="btn btn-ghost btn-sm" id="prev-track-btn">← Prev</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="next-track-btn">Next →</button>
+            <a class="btn btn-soft btn-sm" id="download-all-zip" href="#" download>Download All (.zip)</a>
+          </div>
+        </div>
+        <div class="playlist-chips" id="playlist-chips"></div>
       </div>
 
       <article class="reading-sheet" id="reading-sheet">

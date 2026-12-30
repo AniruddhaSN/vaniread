@@ -4,22 +4,25 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import io
 import re
 import secrets
 import time
 import uuid
+import zipfile
 from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, FastAPI, File, HTTPException, Request, Response, UploadFile
-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 import auth
 import database as db
 from languages import LANGUAGES, get_language
-from pdf_utils import build_text_pages, ensure_sample_pdf, extract_pdf_pages
+from pdf_analyzer import analyze_document
+from pdf_utils import build_text_pages, ensure_sample_pdf, ensure_sample_qa_pdf, extract_pdf_pages
 from translator import detect_language, translate_text
 from tts_engine import build_srt, synthesize_paragraphs
 
@@ -28,6 +31,7 @@ DATA_DIR = BASE_DIR / "data"
 AUDIO_DIR = DATA_DIR / "audio"
 STATIC_DIR = BASE_DIR / "static"
 SAMPLE_PDF_PATH = DATA_DIR / "sample_misty_hills.pdf"
+SAMPLE_QA_PDF_PATH = DATA_DIR / "sample_question_paper.pdf"
 DB_PATH = DATA_DIR / "vaniread.db"
 
 for d in (DATA_DIR, AUDIO_DIR, STATIC_DIR):
@@ -46,7 +50,7 @@ JOBS: dict[str, dict[str, Any]] = {}
 
 
 def _safe_filename(name: str, fallback: str = "vaniread_audio") -> str:
-    stem = Path(name).stem if "." in name else name
+    stem = re.sub(r"\.(pdf|mp3|txt|srt|zip)$", "", name.strip(), flags=re.IGNORECASE)
     stem = re.sub(r"[^\w\s-]", "", stem, flags=re.UNICODE).strip()
     stem = re.sub(r"[\s_-]+", "_", stem)
     return (stem[:60] or fallback)
@@ -115,6 +119,20 @@ class TextUploadRequest(BaseModel):
     text: str = Field(min_length=1, max_length=120_000)
 
 
+class SectionParagraph(BaseModel):
+    page: int = 1
+    text: str
+
+
+class SectionPayload(BaseModel):
+    title: str = Field(default="Section", max_length=160)
+    paragraphs: list[SectionParagraph] = Field(default_factory=list)
+
+
+class AnalyzeRequest(BaseModel):
+    doc_id: str
+
+
 class ConvertRequest(BaseModel):
     doc_id: str
     target_lang: str = "kn"
@@ -123,6 +141,8 @@ class ConvertRequest(BaseModel):
     page_from: int = Field(default=1, ge=1)
     page_to: int | None = Field(default=None, ge=1)
     translate: bool = True
+    mode: str = Field(default="full")  # "full" | "separate"
+    sections: list[SectionPayload] | None = None
 
 
 class HistoryUpdateRequest(BaseModel):
@@ -229,6 +249,7 @@ async def upload_pdf(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     meta = _store_doc(user["id"], Path(filename).stem, pages, source_kind="pdf")
+    meta["analysis"] = await asyncio.to_thread(analyze_document, pages)
     return JSONResponse(meta)
 
 
@@ -238,6 +259,7 @@ async def upload_text(
 ) -> JSONResponse:
     pages = build_text_pages(req.text)
     meta = _store_doc(user["id"], req.title.strip() or "Pasted Text", pages, source_kind="text")
+    meta["analysis"] = await asyncio.to_thread(analyze_document, pages)
     return JSONResponse(meta)
 
 
@@ -247,44 +269,170 @@ async def load_sample(user: dict[str, Any] = Depends(auth.get_current_user)) -> 
     pdf_bytes = path.read_bytes()
     pages = await asyncio.to_thread(extract_pdf_pages, pdf_bytes)
     meta = _store_doc(user["id"], "Mornings in the Misty Hills", pages, source_kind="sample")
+    meta["analysis"] = await asyncio.to_thread(analyze_document, pages)
     return JSONResponse(meta)
 
 
-# ---------- Conversion Job Pipeline (Protected & Per-User) ----------
+@app.post("/api/sample-qa")
+async def load_sample_qa(user: dict[str, Any] = Depends(auth.get_current_user)) -> JSONResponse:
+    path = await asyncio.to_thread(ensure_sample_qa_pdf, SAMPLE_QA_PDF_PATH)
+    pdf_bytes = path.read_bytes()
+    pages = await asyncio.to_thread(extract_pdf_pages, pdf_bytes)
+    meta = _store_doc(user["id"], "Science Exam Question Bank", pages, source_kind="sample_qa")
+    meta["analysis"] = await asyncio.to_thread(analyze_document, pages)
+    return JSONResponse(meta)
+
+
+@app.post("/api/analyze")
+async def analyze_doc_endpoint(
+    req: AnalyzeRequest, user: dict[str, Any] = Depends(auth.get_current_user)
+) -> JSONResponse:
+    safe_doc_id = re.sub(r"[^a-zA-Z0-9]", "", req.doc_id)
+    doc = db.get_user_document(safe_doc_id, user["id"])
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found.")
+    analysis = await asyncio.to_thread(analyze_document, doc["pages"])
+    return JSONResponse({"analysis": analysis})
+
+
+# ---------- Conversion Job Pipeline (Full PDF OR Separate Topic/Q&A MP3s) ----------
+
+async def _build_single_track(
+    track_job_id: str,
+    user_id: str,
+    doc: dict[str, Any],
+    track_title: str,
+    selected_paras: list[dict[str, Any]],
+    lang_info: dict[str, Any],
+    voice_id: str,
+    voice_label: str,
+    speed: float,
+    do_tx: bool,
+    src_code: str,
+    batch_id: str,
+    track_index: int,
+    track_count: int,
+    on_sub_progress: Any,
+) -> dict[str, Any]:
+    word_budget = 6000
+    trimmed_paras: list[dict[str, Any]] = []
+    used_words = 0
+    truncated = False
+    for item in selected_paras:
+        wc = len(item["original"].split())
+        if used_words > 0 and used_words + wc > word_budget:
+            truncated = True
+            break
+        trimmed_paras.append(item)
+        used_words += wc
+    selected_paras = trimmed_paras
+
+    enriched: list[dict[str, Any]] = []
+    total_p = len(selected_paras)
+    if do_tx:
+        tx_code = lang_info["tx_code"]
+        roman_tx_code = lang_info.get("roman_tx_code")
+        tx_provider = lang_info.get("tx_provider")
+        for idx, item in enumerate(selected_paras):
+            on_sub_progress(
+                (idx / max(1, total_p)) * 0.45,
+                f"Translating to {lang_info['name']} ({idx + 1}/{total_p})…",
+            )
+            translated = await asyncio.to_thread(
+                translate_text, item["original"], src_code, tx_code, tx_provider
+            )
+            spoken = None
+            if roman_tx_code:
+                spoken = await asyncio.to_thread(
+                    translate_text, item["original"], src_code, roman_tx_code, tx_provider
+                )
+            enriched.append(
+                {
+                    "page": item["page"],
+                    "original": item["original"],
+                    "translated": translated or item["original"],
+                    "spoken": spoken,
+                }
+            )
+    else:
+        for item in selected_paras:
+            enriched.append(
+                {
+                    "page": item["page"],
+                    "original": item["original"],
+                    "translated": item["original"],
+                    "spoken": None,
+                }
+            )
+
+    def _tts_progress(cur: int, tot: int, msg: str) -> None:
+        base = 0.45 if do_tx else 0.1
+        span = 0.55 if do_tx else 0.9
+        on_sub_progress(base + ((cur + 1) / max(1, tot)) * span, f"{msg} in {lang_info['name']}…")
+
+    mp3_bytes, timeline, total_dur = await synthesize_paragraphs(
+        enriched,
+        lang_info=lang_info,
+        voice_id=voice_id,
+        speed=speed,
+        on_progress=_tts_progress,
+    )
+
+    if not mp3_bytes or not timeline:
+        raise RuntimeError(f"Audio synthesis produced empty output for '{track_title}'.")
+
+    audio_path = AUDIO_DIR / f"{track_job_id}.mp3"
+    audio_path.write_bytes(mp3_bytes)
+    file_size = len(mp3_bytes)
+
+    pages_used = sorted({p["page"] for p in timeline})
+    prefix = f"{track_index + 1:02d}_" if track_count > 1 else ""
+    download_name = f"{prefix}{_safe_filename(track_title)}_{lang_info['code']}.mp3"
+    result = {
+        "job_id": track_job_id,
+        "doc_id": doc["doc_id"],
+        "batch_id": batch_id,
+        "track_index": track_index,
+        "track_count": track_count,
+        "title": track_title,
+        "source_lang": doc.get("detected_language", {"code": "en", "name": "English"}),
+        "target_lang": {
+            "code": lang_info["code"],
+            "name": lang_info["name"],
+            "native": lang_info["native"],
+            "rtl": lang_info.get("rtl", False),
+            "font_class": lang_info.get("font_class", "script-latin"),
+            "badge": lang_info.get("badge", ""),
+            "note": lang_info.get("note", ""),
+            "mode": lang_info.get("mode", ""),
+        },
+        "was_translated": do_tx,
+        "voice_id": voice_id,
+        "voice_label": voice_label,
+        "speed": speed,
+        "page_from": pages_used[0] if pages_used else 1,
+        "page_to": pages_used[-1] if pages_used else 1,
+        "truncated": truncated,
+        "duration": total_dur,
+        "file_size": file_size,
+        "download_name": download_name,
+        "audio_url": f"/api/audio/{track_job_id}",
+        "download_url": f"/api/download/{track_job_id}",
+        "srt_url": f"/api/srt/{track_job_id}",
+        "zip_url": f"/api/batch/{batch_id}/zip" if track_count > 1 else None,
+        "word_count": sum(len(p["words"]) for p in timeline),
+        "paragraphs": timeline,
+        "created_at": time.time(),
+    }
+    db.save_conversion(user_id, result)
+    return result
+
 
 async def _run_conversion_job(
     job_id: str, user_id: str, doc: dict[str, Any], req: ConvertRequest, lang_info: dict[str, Any]
 ) -> None:
     job = JOBS[job_id]
     try:
-        page_from = max(1, req.page_from)
-        page_to = req.page_to or doc["page_count"]
-        page_to = min(doc["page_count"], max(page_from, page_to))
-
-        selected_paras: list[dict[str, Any]] = []
-        for page in doc["pages"]:
-            pnum = page["page"]
-            if page_from <= pnum <= page_to:
-                for para in page["paragraphs"]:
-                    if para.strip():
-                        selected_paras.append({"page": pnum, "original": para.strip()})
-
-        if not selected_paras:
-            raise ValueError("Selected pages contain no readable text.")
-
-        word_budget = 6000
-        trimmed_paras: list[dict[str, Any]] = []
-        used_words = 0
-        truncated = False
-        for item in selected_paras:
-            wc = len(item["original"].split())
-            if used_words > 0 and used_words + wc > word_budget:
-                truncated = True
-                break
-            trimmed_paras.append(item)
-            used_words += wc
-        selected_paras = trimmed_paras
-
         src_code = (doc.get("detected_language") or {}).get("code", "en")
         do_tx = _should_translate(src_code, lang_info, req.translate)
         voices = lang_info.get("voices") or []
@@ -292,106 +440,91 @@ async def _run_conversion_job(
         voice_id = req.voice_id if req.voice_id in valid_voice_ids else voices[0]["id"]
         voice_label = next((v["label"] for v in voices if v["id"] == voice_id), voice_id)
 
-        enriched: list[dict[str, Any]] = []
-        total_p = len(selected_paras)
-        if do_tx:
-            tx_code = lang_info["tx_code"]
-            roman_tx_code = lang_info.get("roman_tx_code")
-            tx_provider = lang_info.get("tx_provider")
-            job["stage"] = f"Translating to {lang_info['name']}…"
-            job["progress"] = 10
-            for idx, item in enumerate(selected_paras):
-                translated = await asyncio.to_thread(
-                    translate_text, item["original"], src_code, tx_code, tx_provider
-                )
-                spoken = None
-                if roman_tx_code:
-                    spoken = await asyncio.to_thread(
-                        translate_text, item["original"], src_code, roman_tx_code, tx_provider
-                    )
-                enriched.append(
-                    {
-                        "page": item["page"],
-                        "original": item["original"],
-                        "translated": translated or item["original"],
-                        "spoken": spoken,
-                    }
-                )
-                job["progress"] = 10 + int(((idx + 1) / max(1, total_p)) * 40)
-                job["stage"] = f"Translating to {lang_info['name']} ({idx + 1}/{total_p})…"
+        mode = "separate" if (req.mode or "full").strip().lower() == "separate" else "full"
+
+        # Prepare track definitions from user-selected sections OR fallback to page range
+        track_defs: list[tuple[str, list[dict[str, Any]]]] = []
+        if req.sections:
+            cleaned_sections: list[tuple[str, list[dict[str, Any]]]] = []
+            for sec in req.sections:
+                paras = [
+                    {"page": max(1, int(p.page)), "original": p.text.strip()}
+                    for p in sec.paragraphs
+                    if p.text.strip()
+                ]
+                if paras:
+                    cleaned_sections.append((sec.title.strip() or doc["title"], paras))
+            if not cleaned_sections:
+                raise ValueError("Please select at least one topic or question to convert.")
+            if mode == "separate":
+                track_defs = cleaned_sections
+            else:
+                merged: list[dict[str, Any]] = []
+                for _, plist in cleaned_sections:
+                    merged.extend(plist)
+                track_defs = [(doc["title"], merged)]
         else:
-            for item in selected_paras:
-                enriched.append(
-                    {
-                        "page": item["page"],
-                        "original": item["original"],
-                        "translated": item["original"],
-                        "spoken": None,
-                    }
-                )
-            job["progress"] = 45
+            page_from = max(1, req.page_from)
+            page_to = req.page_to or doc["page_count"]
+            page_to = min(doc["page_count"], max(page_from, page_to))
+            selected_paras: list[dict[str, Any]] = []
+            for page in doc["pages"]:
+                pnum = page["page"]
+                if page_from <= pnum <= page_to:
+                    for para in page["paragraphs"]:
+                        if para.strip():
+                            selected_paras.append({"page": pnum, "original": para.strip()})
+            if not selected_paras:
+                raise ValueError("Selected pages contain no readable text.")
+            track_defs = [(doc["title"], selected_paras)]
 
-        job["stage"] = f"Generating {lang_info['name']} audio…"
+        # Cap single batch politely at 25 tracks
+        track_defs = track_defs[:25]
+        track_count = len(track_defs)
+        batch_id = job_id if track_count > 1 else ""
+        created_tracks: list[dict[str, Any]] = []
 
-        def _tts_progress(cur: int, tot: int, msg: str) -> None:
-            job["progress"] = 50 + int(((cur + 1) / max(1, tot)) * 46)
-            job["stage"] = f"{msg} in {lang_info['name']}…"
+        for t_idx, (t_title, t_paras) in enumerate(track_defs):
+            track_job_id = job_id if (track_count == 1 and t_idx == 0) else uuid.uuid4().hex[:12]
 
-        mp3_bytes, timeline, total_dur = await synthesize_paragraphs(
-            enriched,
-            lang_info=lang_info,
-            voice_id=voice_id,
-            speed=req.speed,
-            on_progress=_tts_progress,
-        )
+            def _report(frac: float, msg: str, idx: int = t_idx, title: str = t_title) -> None:
+                overall = int(5 + ((idx + max(0.0, min(1.0, frac))) / max(1, track_count)) * 92)
+                job["progress"] = min(98, overall)
+                if track_count > 1:
+                    job["stage"] = f"Audio {idx + 1}/{track_count} ({title[:34]}{'…' if len(title) > 34 else ''}) · {msg}"
+                else:
+                    job["stage"] = msg
 
-        if not mp3_bytes or not timeline:
-            raise RuntimeError("Audio synthesis produced empty output.")
-
-        audio_path = AUDIO_DIR / f"{job_id}.mp3"
-        audio_path.write_bytes(mp3_bytes)
-        file_size = len(mp3_bytes)
-
-        download_name = f"{_safe_filename(doc['title'])}_{lang_info['code']}.mp3"
-        result = {
-            "job_id": job_id,
-            "doc_id": doc["doc_id"],
-            "title": doc["title"],
-            "source_lang": doc.get("detected_language", {"code": "en", "name": "English"}),
-            "target_lang": {
-                "code": lang_info["code"],
-                "name": lang_info["name"],
-                "native": lang_info["native"],
-                "rtl": lang_info.get("rtl", False),
-                "font_class": lang_info.get("font_class", "script-latin"),
-                "badge": lang_info.get("badge", ""),
-                "note": lang_info.get("note", ""),
-                "mode": lang_info.get("mode", ""),
-            },
-            "was_translated": do_tx,
-            "voice_id": voice_id,
-            "voice_label": voice_label,
-            "speed": req.speed,
-            "page_from": page_from,
-            "page_to": page_to,
-            "truncated": truncated,
-            "duration": total_dur,
-            "file_size": file_size,
-            "download_name": download_name,
-            "audio_url": f"/api/audio/{job_id}",
-            "download_url": f"/api/download/{job_id}",
-            "srt_url": f"/api/srt/{job_id}",
-            "word_count": sum(len(p["words"]) for p in timeline),
-            "paragraphs": timeline,
-            "created_at": time.time(),
-        }
-
-        db.save_conversion(user_id, result)
+            track_res = await _build_single_track(
+                track_job_id=track_job_id,
+                user_id=user_id,
+                doc=doc,
+                track_title=t_title,
+                selected_paras=t_paras,
+                lang_info=lang_info,
+                voice_id=voice_id,
+                voice_label=voice_label,
+                speed=req.speed,
+                do_tx=do_tx,
+                src_code=src_code,
+                batch_id=batch_id,
+                track_index=t_idx,
+                track_count=track_count,
+                on_sub_progress=_report,
+            )
+            created_tracks.append(track_res)
 
         job["status"] = "done"
         job["progress"] = 100
-        job["stage"] = "Ready to listen!"
-        job["result"] = result
+        job["stage"] = (
+            f"Created {len(created_tracks)} separate audio files!"
+            if len(created_tracks) > 1
+            else "Ready to listen!"
+        )
+        job["result"] = created_tracks[0]
+        job["tracks"] = created_tracks
+        job["batch_id"] = batch_id
+        job["zip_url"] = f"/api/batch/{batch_id}/zip" if batch_id else None
 
     except Exception as exc:
         job["status"] = "error"
@@ -431,6 +564,9 @@ async def start_conversion(
         "stage": "Preparing document…",
         "error": None,
         "result": None,
+        "tracks": [],
+        "batch_id": "",
+        "zip_url": None,
     }
     asyncio.create_task(_run_conversion_job(job_id, user["id"], doc, req, lang_info))
     return JSONResponse({"job_id": job_id})
@@ -447,10 +583,65 @@ async def get_job(job_id: str, user: dict[str, Any] = Depends(auth.get_current_u
 
     result = db.get_user_conversion(safe_id, user["id"])
     if result:
+        batch_id = result.get("batch_id") or ""
+        tracks = db.list_batch_conversions(batch_id, user["id"]) if batch_id else [result]
         return JSONResponse(
-            {"job_id": safe_id, "status": "done", "progress": 100, "stage": "Ready to listen!", "result": result}
+            {
+                "job_id": safe_id,
+                "status": "done",
+                "progress": 100,
+                "stage": "Ready to listen!",
+                "result": result,
+                "tracks": tracks,
+                "batch_id": batch_id,
+                "zip_url": f"/api/batch/{batch_id}/zip" if (batch_id and len(tracks) > 1) else None,
+            }
         )
     raise HTTPException(status_code=404, detail="Conversion job not found.")
+
+
+@app.get("/api/batch/{batch_id}")
+async def get_batch(batch_id: str, user: dict[str, Any] = Depends(auth.get_current_user)) -> JSONResponse:
+    safe_id = re.sub(r"[^a-zA-Z0-9]", "", batch_id)
+    tracks = db.list_batch_conversions(safe_id, user["id"])
+    if not tracks:
+        raise HTTPException(status_code=404, detail="Audio playlist not found.")
+    return JSONResponse(
+        {
+            "batch_id": safe_id,
+            "tracks": tracks,
+            "zip_url": f"/api/batch/{safe_id}/zip",
+        }
+    )
+
+
+@app.get("/api/batch/{batch_id}/zip")
+async def download_batch_zip(batch_id: str, user: dict[str, Any] = Depends(auth.get_current_user)) -> StreamingResponse:
+    safe_id = re.sub(r"[^a-zA-Z0-9]", "", batch_id)
+    tracks = db.list_batch_conversions(safe_id, user["id"])
+    if not tracks:
+        raise HTTPException(status_code=404, detail="Audio pack not found.")
+
+    buf = io.BytesIO()
+    added = 0
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for idx, tr in enumerate(tracks):
+            audio_path = AUDIO_DIR / f"{tr['job_id']}.mp3"
+            if not audio_path.exists():
+                continue
+            fname = tr.get("download_name") or f"{idx + 1:02d}_{_safe_filename(tr['title'])}.mp3"
+            zf.write(audio_path, arcname=fname)
+            added += 1
+
+    if added == 0:
+        raise HTTPException(status_code=404, detail="No audio files available to zip.")
+
+    buf.seek(0)
+    return StreamingResponse(
+        buf,
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="vaniread_topics_{safe_id[:6]}.zip"'},
+    )
 
 
 @app.get("/api/audio/{job_id}")

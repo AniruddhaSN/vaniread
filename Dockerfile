@@ -7,7 +7,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 # Copy app source
-COPY app.py auth.py database.py languages.py pdf_utils.py translator.py tts_engine.py ./
+COPY app.py auth.py database.py languages.py pdf_analyzer.py pdf_utils.py translator.py tts_engine.py ./
 COPY static ./static
 
 # Runtime data directory
