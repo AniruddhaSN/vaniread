@@ -99,24 +99,11 @@ class RegisterRequest(BaseModel):
     login_id: str = Field(min_length=3, max_length=80)
     password: str = Field(min_length=6, max_length=128)
     display_name: str = Field(default="", max_length=60)
-    phone: str = Field(default="", max_length=20)
-    otp_code: str = Field(default="", max_length=10)
 
 
 class LoginRequest(BaseModel):
     login_id: str = Field(min_length=3, max_length=80)
     password: str = Field(min_length=1, max_length=128)
-
-
-class PhoneOtpRequest(BaseModel):
-    phone: str = Field(min_length=10, max_length=20)
-    purpose: str = Field(default="verify")  # "verify" | "reset"
-
-
-class ResetPasswordRequest(BaseModel):
-    phone: str = Field(min_length=10, max_length=20)
-    otp_code: str = Field(min_length=6, max_length=6)
-    new_password: str = Field(min_length=6, max_length=128)
 
 
 class ProfileUpdateRequest(BaseModel):
@@ -154,43 +141,7 @@ async def list_languages() -> JSONResponse:
     return JSONResponse({"languages": LANGUAGES})
 
 
-# ---------- Authentication Endpoints (Login ID + Password + Fast2SMS) ----------
-
-@app.get("/api/auth/config")
-async def auth_config() -> JSONResponse:
-    return JSONResponse(auth.get_fast2sms_status())
-
-
-@app.post("/api/auth/phone/send-otp")
-async def phone_send_otp(req: PhoneOtpRequest, request: Request) -> JSONResponse:
-    phone_e164 = auth.normalize_indian_phone(req.phone)
-    purpose = (req.purpose or "verify").strip().lower()
-    if purpose == "reset":
-        existing = db.get_user_by_phone(phone_e164)
-        if not existing:
-            raise HTTPException(
-                status_code=404,
-                detail="No account is linked to this mobile number yet. Please create an account or sign in with your Login ID.",
-            )
-
-    client_ip = auth.get_client_ip(request)
-    auth.check_otp_rate_limit(phone_e164, client_ip)
-
-    code = auth.generate_otp_code()
-    delivery = await asyncio.to_thread(auth.send_fast2sms_otp, phone_e164, code)
-    db.store_otp(phone_e164, "phone", auth.hash_otp(phone_e164, code), client_ip, time.time() + auth.OTP_TTL_SECONDS)
-
-    return JSONResponse(
-        {
-            "ok": True,
-            "phone": phone_e164,
-            "phone_masked": auth.mask_phone(phone_e164),
-            "delivery_mode": delivery["mode"],
-            "cooldown_seconds": auth.OTP_COOLDOWN_SECONDS,
-            "demo_code": delivery.get("demo_code"),
-        }
-    )
-
+# ---------- Authentication Endpoints (Login ID + Password) ----------
 
 @app.post("/api/auth/register")
 async def register(req: RegisterRequest, request: Request) -> JSONResponse:
@@ -198,22 +149,12 @@ async def register(req: RegisterRequest, request: Request) -> JSONResponse:
     if db.get_user_by_login_id(login_id):
         raise HTTPException(status_code=409, detail="That Login ID is already taken. Please sign in or choose a different one.")
 
-    phone_e164 = ""
-    phone_verified = False
-    if req.phone.strip():
-        phone_e164 = auth.normalize_indian_phone(req.phone)
-        if req.otp_code.strip():
-            auth.verify_stored_otp(phone_e164, req.otp_code)
-            phone_verified = True
-
     pw_hash = await asyncio.to_thread(auth.hash_password, req.password)
     user = db.create_user(
         user_id=uuid.uuid4().hex[:16],
         identifier=login_id,
         password_hash=pw_hash,
         display_name=req.display_name.strip(),
-        phone=phone_e164,
-        phone_verified=phone_verified,
     )
     raw_token = secrets.token_urlsafe(32)
     db.create_session(auth.hash_token(raw_token), user["id"], time.time() + auth.SESSION_TTL_SECONDS)
@@ -225,15 +166,8 @@ async def register(req: RegisterRequest, request: Request) -> JSONResponse:
 
 @app.post("/api/auth/login")
 async def login(req: LoginRequest, request: Request) -> JSONResponse:
-    raw_id = (req.login_id or "").strip()
-    user = db.get_user_by_login_id(raw_id.lower())
-    if not user:
-        # Also allow signing in with registered Indian mobile number
-        try:
-            phone_e164 = auth.normalize_indian_phone(raw_id)
-            user = db.get_user_by_phone(phone_e164)
-        except HTTPException:
-            user = None
+    login_id = (req.login_id or "").strip().lower()
+    user = db.get_user_by_login_id(login_id)
 
     if not user or not user.get("password_hash"):
         raise HTTPException(status_code=401, detail="Invalid Login ID or password.")
@@ -247,26 +181,6 @@ async def login(req: LoginRequest, request: Request) -> JSONResponse:
     db.create_session(auth.hash_token(raw_token), user["id"], time.time() + auth.SESSION_TTL_SECONDS)
 
     out = JSONResponse({"ok": True, "user": auth.public_user_dict(user)})
-    auth.set_session_cookie(out, raw_token, request)
-    return out
-
-
-@app.post("/api/auth/reset-password")
-async def reset_password(req: ResetPasswordRequest, request: Request) -> JSONResponse:
-    phone_e164 = auth.normalize_indian_phone(req.phone)
-    user = db.get_user_by_phone(phone_e164)
-    if not user:
-        raise HTTPException(status_code=404, detail="No account is linked to this mobile number.")
-
-    auth.verify_stored_otp(phone_e164, req.otp_code)
-    new_hash = await asyncio.to_thread(auth.hash_password, req.new_password)
-    db.update_user_password(user["id"], new_hash)
-    db.update_user_phone(user["id"], phone_e164, verified=True)
-    db.delete_all_user_sessions(user["id"])
-
-    raw_token = secrets.token_urlsafe(32)
-    db.create_session(auth.hash_token(raw_token), user["id"], time.time() + auth.SESSION_TTL_SECONDS)
-    out = JSONResponse({"ok": True, "user": auth.public_user_dict(db.get_user_by_login_id(user["identifier"]) or user)})
     auth.set_session_cookie(out, raw_token, request)
     return out
 

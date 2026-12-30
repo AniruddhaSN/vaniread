@@ -10,7 +10,3 @@ services:
     envVars:
       - key: SESSION_SECRET
         generateValue: true
-      - key: FAST2SMS_API_KEY
-        sync: false
-      - key: ALLOW_DEMO_OTP
-        value: "false"

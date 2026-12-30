@@ -56,7 +56,7 @@
   </header>
 
   <main class="main-shell">
-    <!-- AUTH GATE: Login ID + Password (with Fast2SMS Mobile OTP verification & password reset) -->
+    <!-- AUTH GATE: Login ID + Password -->
     <section class="auth-view" id="auth-view" hidden aria-label="Sign in to VaniRead">
       <div class="auth-card">
         <div class="auth-head">
@@ -78,8 +78,8 @@
         <!-- SIGN IN PANEL -->
         <div id="auth-panel-login">
           <div class="field-group">
-            <label class="field-label" for="login-id-input">Login ID (or mobile number)</label>
-            <input type="text" id="login-id-input" class="text-input" placeholder="e.g. ananya or 9876543210" autocomplete="username" autocapitalize="none" />
+            <label class="field-label" for="login-id-input">Login ID</label>
+            <input type="text" id="login-id-input" class="text-input" placeholder="e.g. ananya" autocomplete="username" autocapitalize="none" />
           </div>
 
           <div class="field-group">
@@ -91,10 +91,6 @@
           </div>
 
           <button type="button" class="btn btn-primary btn-convert" id="login-submit-btn">Sign In</button>
-
-          <div class="auth-verify-links auth-center-link">
-            <button type="button" class="link-btn" id="open-reset-btn">Forgot password? Reset with Fast2SMS OTP</button>
-          </div>
         </div>
 
         <!-- CREATE ACCOUNT PANEL -->
@@ -122,64 +118,7 @@
             <input type="password" id="reg-password-confirm" class="text-input" placeholder="Re-enter password" autocomplete="new-password" />
           </div>
 
-          <div class="field-group">
-            <label class="field-label" for="reg-phone-input">Mobile number (+91) <span class="optional-tag">(optional · Fast2SMS OTP)</span></label>
-            <div class="phone-otp-inline">
-              <input type="tel" id="reg-phone-input" class="text-input" placeholder="9876543210" autocomplete="tel" inputmode="tel" />
-              <button type="button" class="btn btn-secondary btn-sm" id="reg-send-otp-btn">Send OTP</button>
-            </div>
-            <p class="field-hint" id="reg-fast2sms-hint">Add your 10-digit Indian number for mobile login &amp; password reset via Fast2SMS.</p>
-          </div>
-
-          <div class="demo-otp-box" id="reg-demo-otp-box" hidden>
-            <span>Test mode (Fast2SMS key not added yet). Your OTP:</span>
-            <strong id="reg-demo-otp-value">000000</strong>
-          </div>
-
-          <div class="field-group" id="reg-otp-group" hidden>
-            <label class="field-label" for="reg-otp-input">6-digit Fast2SMS OTP</label>
-            <input type="text" id="reg-otp-input" class="text-input otp-input" placeholder="• • • • • •" maxlength="6" inputmode="numeric" autocomplete="one-time-code" />
-          </div>
-
           <button type="button" class="btn btn-primary btn-convert" id="reg-submit-btn">Create Account &amp; Sign In</button>
-        </div>
-
-        <!-- FORGOT PASSWORD (FAST2SMS OTP) PANEL -->
-        <div id="auth-panel-reset" hidden>
-          <p class="verify-sent-text">Reset your password using your registered Indian mobile number via <strong>Fast2SMS</strong> OTP.</p>
-
-          <div class="auth-notice" id="reset-fast2sms-notice" hidden></div>
-
-          <div class="field-group">
-            <label class="field-label" for="reset-phone-input">Registered mobile number (+91)</label>
-            <div class="phone-otp-inline">
-              <input type="tel" id="reset-phone-input" class="text-input" placeholder="9876543210" autocomplete="tel" inputmode="tel" />
-              <button type="button" class="btn btn-secondary btn-sm" id="reset-send-otp-btn">Send OTP</button>
-            </div>
-          </div>
-
-          <div class="demo-otp-box" id="reset-demo-otp-box" hidden>
-            <span>Test mode (Fast2SMS key not added yet). Your OTP:</span>
-            <strong id="reset-demo-otp-value">000000</strong>
-          </div>
-
-          <div id="reset-step2" hidden>
-            <div class="field-group">
-              <label class="field-label" for="reset-otp-input">6-digit Fast2SMS OTP</label>
-              <input type="text" id="reset-otp-input" class="text-input otp-input" placeholder="• • • • • •" maxlength="6" inputmode="numeric" autocomplete="one-time-code" />
-            </div>
-
-            <div class="field-group">
-              <label class="field-label" for="reset-new-password">New password</label>
-              <input type="password" id="reset-new-password" class="text-input" placeholder="At least 6 characters" autocomplete="new-password" />
-            </div>
-
-            <button type="button" class="btn btn-primary btn-convert" id="reset-submit-btn">Reset Password &amp; Sign In</button>
-          </div>
-
-          <div class="auth-verify-links auth-center-link">
-            <button type="button" class="link-btn" id="back-to-login-btn">← Back to Sign In</button>
-          </div>
         </div>
 
         <div class="error-box" id="auth-error-box" hidden role="alert"></div>

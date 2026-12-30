@@ -1,4 +1,4 @@
-"""Authentication helpers for VaniRead: Login ID + Password (scrypt) and Fast2SMS OTP."""
+"""Authentication helpers for VaniRead: Login ID + Password (scrypt)."""
 
 from __future__ import annotations
 
@@ -7,22 +7,15 @@ import hmac
 import os
 import re
 import secrets
-import time
 from pathlib import Path
 from typing import Any
 
-import requests
 from fastapi import HTTPException, Request, Response
 
 import database as db
 
 SESSION_COOKIE_NAME = "vaniread_session"
 SESSION_TTL_SECONDS = 30 * 24 * 3600  # 30 days
-OTP_TTL_SECONDS = 10 * 60  # 10 minutes
-OTP_COOLDOWN_SECONDS = 45
-OTP_MAX_PER_IDENTIFIER_15M = 5
-OTP_MAX_PER_IP_15M = 15
-OTP_MAX_ATTEMPTS = 5
 
 _LOGIN_ID_RE = re.compile(r"^[a-zA-Z0-9._@+\-]{3,80}$")
 _SECRET_KEY: bytes | None = None
@@ -51,12 +44,6 @@ def init_auth_secret(data_dir: Path) -> None:
     _SECRET_KEY = generated.encode("utf-8")
 
 
-def _get_secret() -> bytes:
-    if _SECRET_KEY is None:
-        raise RuntimeError("Auth secret not initialized")
-    return _SECRET_KEY
-
-
 # ---------- Password Hashing (stdlib scrypt) ----------
 
 def hash_password(password: str) -> str:
@@ -80,22 +67,11 @@ def verify_password(password: str, stored_hash: str) -> bool:
     return hmac.compare_digest(derived, expected)
 
 
-# ---------- OTP Hashing & Token Helpers ----------
-
-def hash_otp(identifier: str, code: str) -> str:
-    msg = f"{identifier}:{code}".encode("utf-8")
-    return hmac.new(_get_secret(), msg, hashlib.sha256).hexdigest()
-
-
 def hash_token(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
-def generate_otp_code() -> str:
-    return f"{secrets.randbelow(1_000_000):06d}"
-
-
-# ---------- Validation & Normalization ----------
+# ---------- Validation ----------
 
 def normalize_login_id(raw: str) -> str:
     val = (raw or "").strip().lower()
@@ -109,128 +85,7 @@ def normalize_login_id(raw: str) -> str:
     return val
 
 
-def normalize_indian_phone(raw: str) -> str:
-    """Normalize 10-digit Indian mobile numbers (or +91XXXXXXXXXX) to E.164 +91XXXXXXXXXX."""
-    cleaned = re.sub(r"[\s\-().]+", "", (raw or "").strip())
-    if cleaned.startswith("00"):
-        cleaned = "+" + cleaned[2:]
-    digits = re.sub(r"\D", "", cleaned)
-    if len(digits) == 10 and digits[0] in "6789":
-        return f"+91{digits}"
-    if len(digits) == 12 and digits.startswith("91") and digits[2] in "6789":
-        return f"+{digits}"
-    raise HTTPException(
-        status_code=400,
-        detail="Please enter a valid 10-digit Indian mobile number (e.g. 9876543210).",
-    )
-
-
-def mask_phone(phone: str) -> str:
-    if not phone:
-        return ""
-    if len(phone) <= 6:
-        return phone
-    return f"{phone[:3]}••••{phone[-4:]}"
-
-
-def get_fast2sms_status() -> dict[str, Any]:
-    """Return Fast2SMS configuration status."""
-    fast2sms_configured = bool(os.getenv("FAST2SMS_API_KEY", "").strip())
-    allow_demo = os.getenv("ALLOW_DEMO_OTP", "false").strip().lower() in ("1", "true", "yes")
-    return {
-        "fast2sms_configured": fast2sms_configured,
-        "allow_demo_otp": allow_demo,
-        "otp_available": fast2sms_configured or allow_demo,
-    }
-
-
-def send_fast2sms_otp(phone_e164: str, code: str) -> dict[str, Any]:
-    """Send 6-digit OTP via Fast2SMS (Indian +91 mobile numbers)."""
-    api_key = os.getenv("FAST2SMS_API_KEY", "").strip()
-    allow_demo = os.getenv("ALLOW_DEMO_OTP", "false").strip().lower() in ("1", "true", "yes")
-
-    digits = re.sub(r"\D", "", phone_e164)
-    if digits.startswith("91") and len(digits) == 12:
-        digits = digits[2:]
-    if len(digits) != 10:
-        raise HTTPException(status_code=400, detail="Fast2SMS supports 10-digit Indian (+91) mobile numbers.")
-
-    if api_key:
-        resp = requests.post(
-            "https://www.fast2sms.com/dev/bulkV2",
-            headers={"authorization": api_key, "Content-Type": "application/json"},
-            json={"route": "otp", "variables_values": code, "numbers": digits},
-            timeout=12,
-        )
-        try:
-            payload = resp.json()
-        except Exception:
-            payload = {}
-        if resp.status_code >= 400 or payload.get("return") is False:
-            msg = payload.get("message") or f"HTTP {resp.status_code}"
-            raise HTTPException(status_code=502, detail=f"Fast2SMS could not send OTP: {msg}")
-        return {"mode": "fast2sms", "demo_code": None}
-
-    if allow_demo:
-        return {"mode": "demo", "demo_code": code}
-
-    raise HTTPException(
-        status_code=503,
-        detail="Fast2SMS is not connected yet. Add FAST2SMS_API_KEY in Render Environment to send real SMS OTPs.",
-    )
-
-
-def verify_stored_otp(phone_e164: str, code: str) -> None:
-    """Validate and consume the latest active OTP for a phone number."""
-    clean_code = re.sub(r"\D", "", code or "")
-    if len(clean_code) != 6:
-        raise HTTPException(status_code=400, detail="Please enter the 6-digit SMS OTP code.")
-
-    record = db.get_latest_active_otp(phone_e164)
-    if not record:
-        raise HTTPException(status_code=400, detail="No active OTP found for this number. Please tap Send OTP first.")
-    if time.time() > float(record["expires_at"]):
-        db.mark_otp_used(int(record["id"]))
-        raise HTTPException(status_code=400, detail="This OTP has expired. Please request a new OTP.")
-    if int(record["attempts"]) >= OTP_MAX_ATTEMPTS:
-        db.mark_otp_used(int(record["id"]))
-        raise HTTPException(status_code=429, detail="Too many wrong attempts. Please request a new OTP.")
-
-    if not hmac.compare_digest(record["code_hash"], hash_otp(phone_e164, clean_code)):
-        attempts_after = int(record["attempts"]) + 1
-        invalidate = attempts_after >= OTP_MAX_ATTEMPTS
-        db.increment_otp_attempts(int(record["id"]), invalidate=invalidate)
-        remaining = max(0, OTP_MAX_ATTEMPTS - attempts_after)
-        msg = (
-            "Wrong OTP. Too many attempts — please request a new OTP."
-            if invalidate
-            else f"Incorrect OTP. {remaining} attempt{'s' if remaining != 1 else ''} left."
-        )
-        raise HTTPException(status_code=400, detail=msg)
-
-    db.mark_otp_used(int(record["id"]))
-
-
-def check_otp_rate_limit(phone_e164: str, request_ip: str) -> None:
-    now = time.time()
-    count_id, count_ip, latest_id = db.count_recent_otps(phone_e164, request_ip, now - 15 * 60)
-    if latest_id is not None and (now - latest_id) < OTP_COOLDOWN_SECONDS:
-        wait = int(OTP_COOLDOWN_SECONDS - (now - latest_id)) + 1
-        raise HTTPException(status_code=429, detail=f"Please wait {wait} seconds before requesting another OTP.")
-    if count_id >= OTP_MAX_PER_IDENTIFIER_15M:
-        raise HTTPException(status_code=429, detail="Too many OTP requests. Please try again in 15 minutes.")
-    if count_ip >= OTP_MAX_PER_IP_15M:
-        raise HTTPException(status_code=429, detail="Too many requests from this network. Please try again later.")
-
-
 # ---------- Sessions & Cookies ----------
-
-def get_client_ip(request: Request) -> str:
-    fwd = request.headers.get("x-forwarded-for", "")
-    if fwd:
-        return fwd.split(",")[0].strip()[:64]
-    return (request.client.host if request.client else "unknown")[:64]
-
 
 def set_session_cookie(response: Response, token: str, request: Request) -> None:
     is_https = request.headers.get("x-forwarded-proto", request.url.scheme) == "https"
@@ -260,13 +115,10 @@ def extract_session_token(request: Request) -> str | None:
 
 
 def public_user_dict(user: dict[str, Any]) -> dict[str, Any]:
-    phone = user.get("phone") or ""
     return {
         "id": user["id"],
         "login_id": user["identifier"],
         "display_name": user.get("display_name") or user["identifier"],
-        "phone_masked": mask_phone(phone) if phone else "",
-        "phone_verified": bool(user.get("phone_verified")),
         "created_at": user.get("created_at"),
     }
 

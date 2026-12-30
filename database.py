@@ -1,4 +1,4 @@
-"""SQLite persistence layer for VaniRead users (Login ID + Password + Fast2SMS phone), sessions, documents, and per-user history."""
+"""SQLite persistence layer for VaniRead users (Login ID + Password), sessions, documents, and per-user history."""
 
 from __future__ import annotations
 
@@ -30,25 +30,9 @@ def init_db(db_path: Path) -> None:
                 identifier_type TEXT NOT NULL DEFAULT 'login_id',
                 display_name TEXT NOT NULL DEFAULT '',
                 password_hash TEXT NOT NULL DEFAULT '',
-                phone TEXT NOT NULL DEFAULT '',
-                phone_verified INTEGER NOT NULL DEFAULT 0,
                 created_at REAL NOT NULL,
                 last_login_at REAL NOT NULL
             );
-
-            CREATE TABLE IF NOT EXISTS otp_codes (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                identifier TEXT NOT NULL,
-                identifier_type TEXT NOT NULL,
-                code_hash TEXT NOT NULL,
-                request_ip TEXT NOT NULL DEFAULT '',
-                created_at REAL NOT NULL,
-                expires_at REAL NOT NULL,
-                attempts INTEGER NOT NULL DEFAULT 0,
-                used INTEGER NOT NULL DEFAULT 0
-            );
-            CREATE INDEX IF NOT EXISTS idx_otp_identifier ON otp_codes(identifier, created_at);
-            CREATE INDEX IF NOT EXISTS idx_otp_ip ON otp_codes(request_ip, created_at);
 
             CREATE TABLE IF NOT EXISTS sessions (
                 token_hash TEXT PRIMARY KEY,
@@ -99,15 +83,13 @@ def init_db(db_path: Path) -> None:
             """
         )
 
-        # Safe migrations for pre-existing databases created before Login ID + Password
+        # Safe migrations for any pre-existing database
         schema_row = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='users'").fetchone()
         schema_sql = (schema_row["sql"] or "") if schema_row else ""
         if "CHECK(identifier_type" in schema_sql:
             conn.execute("PRAGMA foreign_keys=OFF")
             cols_old = {row["name"] for row in conn.execute("PRAGMA table_info(users)").fetchall()}
             pw_col = "password_hash" if "password_hash" in cols_old else "''"
-            ph_col = "phone" if "phone" in cols_old else "''"
-            pv_col = "phone_verified" if "phone_verified" in cols_old else "0"
             conn.executescript(
                 f"""
                 CREATE TABLE users_new (
@@ -116,13 +98,11 @@ def init_db(db_path: Path) -> None:
                     identifier_type TEXT NOT NULL DEFAULT 'login_id',
                     display_name TEXT NOT NULL DEFAULT '',
                     password_hash TEXT NOT NULL DEFAULT '',
-                    phone TEXT NOT NULL DEFAULT '',
-                    phone_verified INTEGER NOT NULL DEFAULT 0,
                     created_at REAL NOT NULL,
                     last_login_at REAL NOT NULL
                 );
-                INSERT INTO users_new (id, identifier, identifier_type, display_name, password_hash, phone, phone_verified, created_at, last_login_at)
-                SELECT id, identifier, identifier_type, display_name, {pw_col}, {ph_col}, {pv_col}, created_at, last_login_at FROM users;
+                INSERT INTO users_new (id, identifier, identifier_type, display_name, password_hash, created_at, last_login_at)
+                SELECT id, identifier, identifier_type, display_name, {pw_col}, created_at, last_login_at FROM users;
                 DROP TABLE users;
                 ALTER TABLE users_new RENAME TO users;
                 """
@@ -132,11 +112,6 @@ def init_db(db_path: Path) -> None:
             cols = {row["name"] for row in conn.execute("PRAGMA table_info(users)").fetchall()}
             if "password_hash" not in cols:
                 conn.execute("ALTER TABLE users ADD COLUMN password_hash TEXT NOT NULL DEFAULT ''")
-            if "phone" not in cols:
-                conn.execute("ALTER TABLE users ADD COLUMN phone TEXT NOT NULL DEFAULT ''")
-            if "phone_verified" not in cols:
-                conn.execute("ALTER TABLE users ADD COLUMN phone_verified INTEGER NOT NULL DEFAULT 0")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_users_phone ON users(phone)")
 
 
 def _connect() -> sqlite3.Connection:
@@ -148,62 +123,6 @@ def _connect() -> sqlite3.Connection:
     return conn
 
 
-# ---------- OTP Codes (Fast2SMS) ----------
-
-def count_recent_otps(identifier: str, request_ip: str, since_ts: float) -> tuple[int, int, float | None]:
-    """Return (count_for_identifier, count_for_ip, latest_ts_for_identifier)."""
-    with _DB_LOCK, _connect() as conn:
-        row_id = conn.execute(
-            "SELECT COUNT(*), MAX(created_at) FROM otp_codes WHERE identifier = ? AND created_at >= ?",
-            (identifier, since_ts),
-        ).fetchone()
-        row_ip = conn.execute(
-            "SELECT COUNT(*) FROM otp_codes WHERE request_ip = ? AND created_at >= ?",
-            (request_ip, since_ts),
-        ).fetchone()
-        return int(row_id[0]), int(row_ip[0]), float(row_id[1]) if row_id[1] is not None else None
-
-
-def store_otp(identifier: str, identifier_type: str, code_hash: str, request_ip: str, expires_at: float) -> None:
-    now = time.time()
-    with _DB_LOCK, _connect() as conn:
-        conn.execute("UPDATE otp_codes SET used = 1 WHERE identifier = ? AND used = 0", (identifier,))
-        conn.execute(
-            """
-            INSERT INTO otp_codes (identifier, identifier_type, code_hash, request_ip, created_at, expires_at, attempts, used)
-            VALUES (?, ?, ?, ?, ?, ?, 0, 0)
-            """,
-            (identifier, identifier_type, code_hash, request_ip, now, expires_at),
-        )
-        conn.execute("DELETE FROM otp_codes WHERE expires_at < ?", (now - 86400,))
-
-
-def get_latest_active_otp(identifier: str) -> dict[str, Any] | None:
-    with _DB_LOCK, _connect() as conn:
-        row = conn.execute(
-            """
-            SELECT * FROM otp_codes
-            WHERE identifier = ? AND used = 0
-            ORDER BY created_at DESC LIMIT 1
-            """,
-            (identifier,),
-        ).fetchone()
-        return dict(row) if row else None
-
-
-def increment_otp_attempts(otp_id: int, invalidate: bool = False) -> None:
-    with _DB_LOCK, _connect() as conn:
-        if invalidate:
-            conn.execute("UPDATE otp_codes SET attempts = attempts + 1, used = 1 WHERE id = ?", (otp_id,))
-        else:
-            conn.execute("UPDATE otp_codes SET attempts = attempts + 1 WHERE id = ?", (otp_id,))
-
-
-def mark_otp_used(otp_id: int) -> None:
-    with _DB_LOCK, _connect() as conn:
-        conn.execute("UPDATE otp_codes SET used = 1 WHERE id = ?", (otp_id,))
-
-
 # ---------- Users & Auth ----------
 
 def get_user_by_login_id(identifier: str) -> dict[str, Any] | None:
@@ -212,24 +131,11 @@ def get_user_by_login_id(identifier: str) -> dict[str, Any] | None:
         return dict(row) if row else None
 
 
-def get_user_by_phone(phone: str) -> dict[str, Any] | None:
-    if not phone:
-        return None
-    with _DB_LOCK, _connect() as conn:
-        row = conn.execute(
-            "SELECT * FROM users WHERE phone = ? OR identifier = ? ORDER BY phone_verified DESC, last_login_at DESC LIMIT 1",
-            (phone, phone),
-        ).fetchone()
-        return dict(row) if row else None
-
-
 def create_user(
     user_id: str,
     identifier: str,
     password_hash: str,
     display_name: str = "",
-    phone: str = "",
-    phone_verified: bool = False,
 ) -> dict[str, Any]:
     now = time.time()
     clean_name = display_name.strip() or identifier.split("@", 1)[0][:40]
@@ -238,19 +144,10 @@ def create_user(
             """
             INSERT INTO users (
                 id, identifier, identifier_type, display_name, password_hash,
-                phone, phone_verified, created_at, last_login_at
-            ) VALUES (?, ?, 'login_id', ?, ?, ?, ?, ?, ?)
+                created_at, last_login_at
+            ) VALUES (?, ?, 'login_id', ?, ?, ?, ?)
             """,
-            (
-                user_id,
-                identifier,
-                clean_name,
-                password_hash,
-                phone,
-                1 if phone_verified else 0,
-                now,
-                now,
-            ),
+            (user_id, identifier, clean_name, password_hash, now, now),
         )
         row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
         return dict(row)
@@ -259,21 +156,6 @@ def create_user(
 def touch_user_login(user_id: str) -> None:
     with _DB_LOCK, _connect() as conn:
         conn.execute("UPDATE users SET last_login_at = ? WHERE id = ?", (time.time(), user_id))
-
-
-def update_user_password(user_id: str, password_hash: str) -> None:
-    with _DB_LOCK, _connect() as conn:
-        conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (password_hash, user_id))
-
-
-def update_user_phone(user_id: str, phone: str, verified: bool = True) -> dict[str, Any] | None:
-    with _DB_LOCK, _connect() as conn:
-        conn.execute(
-            "UPDATE users SET phone = ?, phone_verified = ? WHERE id = ?",
-            (phone, 1 if verified else 0, user_id),
-        )
-        row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
-        return dict(row) if row else None
 
 
 def update_user_display_name(user_id: str, display_name: str) -> dict[str, Any] | None:
@@ -310,11 +192,6 @@ def get_session_user(token_hash: str) -> dict[str, Any] | None:
 def delete_session(token_hash: str) -> None:
     with _DB_LOCK, _connect() as conn:
         conn.execute("DELETE FROM sessions WHERE token_hash = ?", (token_hash,))
-
-
-def delete_all_user_sessions(user_id: str) -> None:
-    with _DB_LOCK, _connect() as conn:
-        conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
 
 
 # ---------- Documents ----------

@@ -1,11 +1,8 @@
-/* VaniRead Frontend Logic — OTP Login, Upload, Languages, Synced Highlighting, Private History (View/Edit/Delete/MP3) */
+/* VaniRead Frontend Logic — Login ID + Password, Upload, Languages, Synced Highlighting, Private History (View/Edit/Delete/MP3) */
 
 const state = {
   user: null,
-  authConfig: null,
-  authPanel: "login", // login | register | reset
-  resendTimer: null,
-  resendLeft: 0,
+  authPanel: "login", // login | register
   languages: [],
   doc: null,
   targetLang: "kn",
@@ -106,10 +103,9 @@ function applyTheme(theme) {
   });
 }
 
-/* ---------- Auth Gate: Login ID + Password + Fast2SMS OTP ---------- */
+/* ---------- Auth Gate: Login ID + Password ---------- */
 function setAuthPanel(panel) {
   state.authPanel = panel;
-  $("auth-mode-tabs").hidden = panel === "reset";
   $("auth-tab-login").classList.toggle("active", panel === "login");
   $("auth-tab-login").setAttribute("aria-selected", String(panel === "login"));
   $("auth-tab-register").classList.toggle("active", panel === "register");
@@ -117,29 +113,7 @@ function setAuthPanel(panel) {
 
   $("auth-panel-login").hidden = panel !== "login";
   $("auth-panel-register").hidden = panel !== "register";
-  $("auth-panel-reset").hidden = panel !== "reset";
   setAuthError("");
-  updateFast2SmsHints();
-}
-
-function updateFast2SmsHints() {
-  const cfg = state.authConfig;
-  const regHint = $("reg-fast2sms-hint");
-  const resetNotice = $("reset-fast2sms-notice");
-  if (!cfg) return;
-
-  if (cfg.fast2sms_configured) {
-    regHint.textContent = "Add your 10-digit Indian number and tap Send OTP to verify via Fast2SMS.";
-    resetNotice.hidden = true;
-  } else if (cfg.allow_demo_otp) {
-    regHint.textContent = "Preview mode: Fast2SMS OTP will display on screen for testing.";
-    resetNotice.hidden = false;
-    resetNotice.textContent = "Preview mode is active: OTP will appear on screen until FAST2SMS_API_KEY is added.";
-  } else {
-    regHint.textContent = "Optional: Fast2SMS OTP sending activates once FAST2SMS_API_KEY is added in Render.";
-    resetNotice.hidden = false;
-    resetNotice.textContent = "Fast2SMS isn't connected yet. Add FAST2SMS_API_KEY in Render Environment to enable SMS OTP password resets.";
-  }
 }
 
 function showAuthView(message = "") {
@@ -165,14 +139,10 @@ function showSignedInApp(user) {
   state.user = user;
   const label = user.display_name || user.login_id || "Account";
   const initial = (label.replace(/[^a-zA-Z0-9]/g, "")[0] || "U").toUpperCase();
-  const subParts = [`ID: ${user.login_id}`];
-  if (user.phone_masked) {
-    subParts.push(`${user.phone_masked}${user.phone_verified ? " ✓" : ""}`);
-  }
   $("user-avatar").textContent = initial;
   $("user-pill-name").textContent = label;
   $("drawer-user-name").textContent = label;
-  $("drawer-user-id").textContent = subParts.join(" · ");
+  $("drawer-user-id").textContent = `ID: ${user.login_id}`;
 
   $("auth-view").hidden = true;
   $("studio-view").hidden = false;
@@ -183,22 +153,6 @@ function showSignedInApp(user) {
 
   loadLanguages();
   loadHistory();
-}
-
-function startBtnCountdown(btn, seconds, defaultLabel) {
-  let left = seconds;
-  btn.disabled = true;
-  btn.textContent = `${left}s`;
-  const timer = setInterval(() => {
-    left -= 1;
-    if (left <= 0) {
-      clearInterval(timer);
-      btn.disabled = false;
-      btn.textContent = defaultLabel;
-    } else {
-      btn.textContent = `${left}s`;
-    }
-  }, 1000);
 }
 
 async function handleLogin() {
@@ -231,50 +185,12 @@ async function handleLogin() {
   }
 }
 
-async function handleSendFast2SmsOtp(phoneInputId, btnId, otpGroupId, demoBoxId, demoValId, purpose) {
-  setAuthError("");
-  const phone = $(phoneInputId).value.trim();
-  if (!phone) {
-    setAuthError("Please enter your 10-digit Indian mobile number first.");
-    return;
-  }
-  const btn = $(btnId);
-  btn.disabled = true;
-  btn.textContent = "Sending…";
-  try {
-    const res = await fetch("/api/auth/phone/send-otp", {
-      method: "POST",
-      credentials: "same-origin",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ phone, purpose }),
-    });
-    const data = await parseJsonSafe(res, "Could not send Fast2SMS OTP.");
-    if (!res.ok) throw new Error(data.detail || "Could not send Fast2SMS OTP.");
-
-    $(otpGroupId).hidden = false;
-    if (data.demo_code) {
-      $(demoValId).textContent = data.demo_code;
-      $(demoBoxId).hidden = false;
-    } else {
-      $(demoBoxId).hidden = true;
-      showToast(`OTP sent via Fast2SMS to ${data.phone_masked}`);
-    }
-    startBtnCountdown(btn, data.cooldown_seconds || 45, "Resend OTP");
-  } catch (err) {
-    setAuthError(err.message);
-    btn.disabled = false;
-    btn.textContent = "Send OTP";
-  }
-}
-
 async function handleRegister() {
   setAuthError("");
   const loginId = $("reg-id-input").value.trim();
   const displayName = $("reg-name-input").value.trim();
   const password = $("reg-password-input").value;
   const confirm = $("reg-password-confirm").value;
-  const phone = $("reg-phone-input").value.trim();
-  const otpCode = $("reg-otp-input").value.trim();
 
   if (!loginId) return setAuthError("Please choose a Login ID.");
   if (password.length < 6) return setAuthError("Password must be at least 6 characters.");
@@ -292,8 +208,6 @@ async function handleRegister() {
         login_id: loginId,
         password,
         display_name: displayName,
-        phone,
-        otp_code: otpCode,
       }),
     });
     const data = await parseJsonSafe(res, "Could not create account.");
@@ -305,37 +219,6 @@ async function handleRegister() {
   } finally {
     btn.disabled = false;
     btn.textContent = "Create Account & Sign In";
-  }
-}
-
-async function handleResetPassword() {
-  setAuthError("");
-  const phone = $("reset-phone-input").value.trim();
-  const otpCode = $("reset-otp-input").value.replace(/\D/g, "");
-  const newPassword = $("reset-new-password").value;
-  if (!phone) return setAuthError("Please enter your registered mobile number.");
-  if (otpCode.length !== 6) return setAuthError("Please enter the 6-digit Fast2SMS OTP.");
-  if (newPassword.length < 6) return setAuthError("New password must be at least 6 characters.");
-
-  const btn = $("reset-submit-btn");
-  btn.disabled = true;
-  btn.textContent = "Resetting…";
-  try {
-    const res = await fetch("/api/auth/reset-password", {
-      method: "POST",
-      credentials: "same-origin",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ phone, otp_code: otpCode, new_password: newPassword }),
-    });
-    const data = await parseJsonSafe(res, "Could not reset password.");
-    if (!res.ok) throw new Error(data.detail || "Could not reset password.");
-    showToast("Password updated! You are signed in.");
-    showSignedInApp(data.user);
-  } catch (err) {
-    setAuthError(err.message);
-  } finally {
-    btn.disabled = false;
-    btn.textContent = "Reset Password & Sign In";
   }
 }
 
@@ -353,12 +236,6 @@ async function handleLogout() {
 }
 
 async function bootstrapAuth() {
-  try {
-    const cfgRes = await fetch("/api/auth/config", { credentials: "same-origin" });
-    if (cfgRes.ok) state.authConfig = await cfgRes.json();
-  } catch {
-    // ignore
-  }
   try {
     const meRes = await fetch("/api/auth/me", { credentials: "same-origin" });
     if (meRes.ok) {
@@ -1085,11 +962,9 @@ function init() {
     btn.addEventListener("click", () => applyTheme(btn.dataset.themeChoice));
   });
 
-  // Auth events (Login ID + Password + Fast2SMS OTP)
+  // Auth events (Login ID + Password)
   $("auth-tab-login").addEventListener("click", () => setAuthPanel("login"));
   $("auth-tab-register").addEventListener("click", () => setAuthPanel("register"));
-  $("open-reset-btn").addEventListener("click", () => setAuthPanel("reset"));
-  $("back-to-login-btn").addEventListener("click", () => setAuthPanel("login"));
 
   $("login-submit-btn").addEventListener("click", handleLogin);
   $("login-id-input").addEventListener("keydown", (e) => { if (e.key === "Enter") handleLogin(); });
@@ -1097,15 +972,6 @@ function init() {
 
   $("reg-submit-btn").addEventListener("click", handleRegister);
   $("reg-password-confirm").addEventListener("keydown", (e) => { if (e.key === "Enter") handleRegister(); });
-  $("reg-send-otp-btn").addEventListener("click", () =>
-    handleSendFast2SmsOtp("reg-phone-input", "reg-send-otp-btn", "reg-otp-group", "reg-demo-otp-box", "reg-demo-otp-value", "verify")
-  );
-
-  $("reset-send-otp-btn").addEventListener("click", () =>
-    handleSendFast2SmsOtp("reset-phone-input", "reset-send-otp-btn", "reset-step2", "reset-demo-otp-box", "reset-demo-otp-value", "reset")
-  );
-  $("reset-submit-btn").addEventListener("click", handleResetPassword);
-  $("reset-new-password").addEventListener("keydown", (e) => { if (e.key === "Enter") handleResetPassword(); });
 
   document.querySelectorAll(".pw-toggle").forEach((btn) => {
     btn.addEventListener("click", () => {
