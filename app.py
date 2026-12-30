@@ -1,20 +1,23 @@
-"""VaniRead FastAPI backend — PDF to MP3 Translator & Word-Synced Reader."""
+"""VaniRead FastAPI backend — Authenticated PDF to MP3 Translator & Word-Synced Reader."""
 
 from __future__ import annotations
 
 import asyncio
-import json
+import hmac
 import re
+import secrets
 import time
 import uuid
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, HTTPException, Request, Response, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+import auth
+import database as db
 from languages import LANGUAGES, get_language
 from pdf_utils import build_text_pages, ensure_sample_pdf, extract_pdf_pages
 from translator import detect_language, translate_text
@@ -23,42 +26,33 @@ from tts_engine import build_srt, synthesize_paragraphs
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
 AUDIO_DIR = DATA_DIR / "audio"
-DOCS_DIR = DATA_DIR / "docs"
-JOBS_DIR = DATA_DIR / "jobs"
 STATIC_DIR = BASE_DIR / "static"
 SAMPLE_PDF_PATH = DATA_DIR / "sample_misty_hills.pdf"
-HISTORY_FILE = DATA_DIR / "history.json"
+DB_PATH = DATA_DIR / "vaniread.db"
 
-for d in (DATA_DIR, AUDIO_DIR, DOCS_DIR, JOBS_DIR, STATIC_DIR):
+for d in (DATA_DIR, AUDIO_DIR, STATIC_DIR):
     d.mkdir(parents=True, exist_ok=True)
 
-app = FastAPI(title="VaniRead", description="PDF to MP3 Audio Converter & Translator for All Indian Languages")
+db.init_db(DB_PATH)
+auth.init_auth_secret(DATA_DIR)
 
-# In-memory job tracker mirrored to disk for persistence across refreshes
+app = FastAPI(
+    title="VaniRead",
+    description="Authenticated PDF to MP3 Audio Converter & Translator for All Indian Languages",
+)
+
+# In-memory live progress tracker keyed by job_id (always includes owner user_id!)
 JOBS: dict[str, dict[str, Any]] = {}
 
 
-def _load_history() -> list[dict[str, Any]]:
-    if not HISTORY_FILE.exists():
-        return []
-    try:
-        return json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
-    except Exception:
-        return []
-
-
-def _save_history(items: list[dict[str, Any]]) -> None:
-    HISTORY_FILE.write_text(json.dumps(items[:30], ensure_ascii=False, indent=2), encoding="utf-8")
-
-
-def _safe_filename(name: str) -> str:
-    stem = Path(name).stem
+def _safe_filename(name: str, fallback: str = "vaniread_audio") -> str:
+    stem = Path(name).stem if "." in name else name
     stem = re.sub(r"[^\w\s-]", "", stem, flags=re.UNICODE).strip()
     stem = re.sub(r"[\s_-]+", "_", stem)
-    return (stem[:60] or "vaniread_audio")
+    return (stem[:60] or fallback)
 
 
-def _store_doc(title: str, pages: list[dict[str, Any]], source_kind: str = "pdf") -> dict[str, Any]:
+def _store_doc(user_id: str, title: str, pages: list[dict[str, Any]], source_kind: str = "pdf") -> dict[str, Any]:
     non_empty_pages = [p for p in pages if p["paragraphs"]]
     if not non_empty_pages:
         raise HTTPException(
@@ -82,19 +76,39 @@ def _store_doc(title: str, pages: list[dict[str, Any]], source_kind: str = "pdf"
         "preview": all_text[:360] + ("…" if len(all_text) > 360 else ""),
         "created_at": time.time(),
     }
-    (DOCS_DIR / f"{doc_id}.json").write_text(json.dumps(doc_record, ensure_ascii=False), encoding="utf-8")
+    db.save_document(user_id, doc_record)
     return {k: v for k, v in doc_record.items() if k != "pages"} | {
-        "page_summaries": [
-            {"page": p["page"], "word_count": p["word_count"]} for p in pages
-        ]
+        "page_summaries": [{"page": p["page"], "word_count": p["word_count"]} for p in pages]
     }
 
 
-def _load_doc(doc_id: str) -> dict[str, Any]:
-    path = DOCS_DIR / f"{re.sub(r'[^a-zA-Z0-9]', '', doc_id)}.json"
-    if not path.exists():
-        raise HTTPException(status_code=404, detail="Document not found. Please upload it again.")
-    return json.loads(path.read_text(encoding="utf-8"))
+def _should_translate(src_code: str, target_info: dict[str, Any], user_wants_translate: bool) -> bool:
+    if not user_wants_translate:
+        return False
+    tx_code = target_info.get("tx_code")
+    if not tx_code:
+        return False
+    src_base = (src_code or "en").split("-")[0].lower()
+    tgt_base = tx_code.split("-")[0].lower()
+    return src_base != tgt_base
+
+
+# ---------- Request Models ----------
+
+class SendOtpRequest(BaseModel):
+    identifier: str = Field(min_length=3, max_length=160)
+    type: str = Field(default="email")  # "email" | "phone"
+
+
+class VerifyOtpRequest(BaseModel):
+    identifier: str = Field(min_length=3, max_length=160)
+    type: str = Field(default="email")
+    code: str = Field(min_length=6, max_length=6)
+    display_name: str = Field(default="", max_length=60)
+
+
+class ProfileUpdateRequest(BaseModel):
+    display_name: str = Field(min_length=1, max_length=60)
 
 
 class TextUploadRequest(BaseModel):
@@ -112,6 +126,12 @@ class ConvertRequest(BaseModel):
     translate: bool = True
 
 
+class HistoryUpdateRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=120)
+
+
+# ---------- Static Shell ----------
+
 @app.get("/")
 async def serve_index() -> FileResponse:
     return FileResponse(STATIC_DIR / "index.html")
@@ -122,8 +142,141 @@ async def list_languages() -> JSONResponse:
     return JSONResponse({"languages": LANGUAGES})
 
 
+# ---------- Authentication Endpoints ----------
+
+@app.get("/api/auth/config")
+async def auth_config() -> JSONResponse:
+    caps = auth.get_delivery_capabilities()
+    return JSONResponse(caps)
+
+
+@app.post("/api/auth/send-otp")
+async def send_otp(req: SendOtpRequest, request: Request) -> JSONResponse:
+    identifier, id_type = auth.normalize_identifier(req.identifier, req.type)
+    client_ip = auth.get_client_ip(request)
+    auth.check_otp_rate_limit(identifier, client_ip)
+
+    code = auth.generate_otp_code()
+    delivery = await asyncio.to_thread(auth.deliver_otp, identifier, id_type, code)
+
+    code_hash = auth.hash_otp(identifier, code)
+    db.store_otp(identifier, id_type, code_hash, client_ip, time.time() + auth.OTP_TTL_SECONDS)
+
+    return JSONResponse(
+        {
+            "ok": True,
+            "identifier": identifier,
+            "identifier_masked": auth.mask_identifier(identifier, id_type),
+            "type": id_type,
+            "delivery_mode": delivery["mode"],
+            "cooldown_seconds": auth.OTP_COOLDOWN_SECONDS,
+            "expires_in_seconds": auth.OTP_TTL_SECONDS,
+            # Returned ONLY when ALLOW_DEMO_OTP=true and no real email/SMS provider is configured
+            "demo_code": delivery.get("demo_code"),
+        }
+    )
+
+
+@app.post("/api/auth/verify-otp")
+async def verify_otp(req: VerifyOtpRequest, request: Request, response: Response) -> JSONResponse:
+    identifier, id_type = auth.normalize_identifier(req.identifier, req.type)
+    code = re.sub(r"\D", "", req.code or "")
+    if len(code) != 6:
+        raise HTTPException(status_code=400, detail="Please enter the 6-digit verification code.")
+
+    record = db.get_latest_active_otp(identifier)
+    if not record:
+        raise HTTPException(status_code=400, detail="No active verification code found. Please request a new code.")
+
+    if time.time() > float(record["expires_at"]):
+        db.mark_otp_used(int(record["id"]))
+        raise HTTPException(status_code=400, detail="This verification code has expired. Please request a new one.")
+
+    if int(record["attempts"]) >= auth.OTP_MAX_ATTEMPTS:
+        db.mark_otp_used(int(record["id"]))
+        raise HTTPException(status_code=429, detail="Too many wrong attempts. Please request a new verification code.")
+
+    expected_hash = record["code_hash"]
+    actual_hash = auth.hash_otp(identifier, code)
+    if not hmac.compare_digest(expected_hash, actual_hash):
+        attempts_after = int(record["attempts"]) + 1
+        invalidate = attempts_after >= auth.OTP_MAX_ATTEMPTS
+        db.increment_otp_attempts(int(record["id"]), invalidate=invalidate)
+        remaining = max(0, auth.OTP_MAX_ATTEMPTS - attempts_after)
+        msg = (
+            "Wrong code. Too many attempts — please request a new code."
+            if invalidate
+            else f"Incorrect verification code. {remaining} attempt{'s' if remaining != 1 else ''} left."
+        )
+        raise HTTPException(status_code=400, detail=msg)
+
+    db.mark_otp_used(int(record["id"]))
+    user = db.upsert_user(
+        user_id_if_new=uuid.uuid4().hex[:16],
+        identifier=identifier,
+        identifier_type=id_type,
+        display_name=req.display_name.strip(),
+    )
+    raw_token = secrets.token_urlsafe(32)
+    db.create_session(auth.hash_token(raw_token), user["id"], time.time() + auth.SESSION_TTL_SECONDS)
+
+    out = JSONResponse(
+        {
+            "ok": True,
+            "user": {
+                "id": user["id"],
+                "identifier": user["identifier"],
+                "identifier_masked": auth.mask_identifier(user["identifier"], user["identifier_type"]),
+                "identifier_type": user["identifier_type"],
+                "display_name": user["display_name"],
+            },
+        }
+    )
+    auth.set_session_cookie(out, raw_token, request)
+    return out
+
+
+@app.get("/api/auth/me")
+async def auth_me(user: dict[str, Any] = Depends(auth.get_current_user)) -> JSONResponse:
+    return JSONResponse({"user": user})
+
+
+@app.patch("/api/auth/profile")
+async def auth_update_profile(
+    req: ProfileUpdateRequest, user: dict[str, Any] = Depends(auth.get_current_user)
+) -> JSONResponse:
+    updated = db.update_user_display_name(user["id"], req.display_name.strip())
+    if not updated:
+        raise HTTPException(status_code=404, detail="Account not found.")
+    return JSONResponse(
+        {
+            "user": {
+                "id": updated["id"],
+                "identifier": updated["identifier"],
+                "identifier_masked": auth.mask_identifier(updated["identifier"], updated["identifier_type"]),
+                "identifier_type": updated["identifier_type"],
+                "display_name": updated["display_name"],
+            }
+        }
+    )
+
+
+@app.post("/api/auth/logout")
+async def auth_logout(request: Request) -> JSONResponse:
+    token = auth.extract_session_token(request)
+    if token:
+        db.delete_session(auth.hash_token(token))
+    out = JSONResponse({"ok": True})
+    auth.clear_session_cookie(out)
+    return out
+
+
+# ---------- Document Endpoints (Protected) ----------
+
 @app.post("/api/upload")
-async def upload_pdf(file: UploadFile = File(...)) -> JSONResponse:
+async def upload_pdf(
+    file: UploadFile = File(...), user: dict[str, Any] = Depends(auth.get_current_user)
+) -> JSONResponse:
     filename = file.filename or "document.pdf"
     if not filename.lower().endswith(".pdf"):
         raise HTTPException(status_code=400, detail="Please upload a valid .pdf file.")
@@ -136,38 +289,33 @@ async def upload_pdf(file: UploadFile = File(...)) -> JSONResponse:
         pages = await asyncio.to_thread(extract_pdf_pages, pdf_bytes)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    meta = _store_doc(Path(filename).stem, pages, source_kind="pdf")
+    meta = _store_doc(user["id"], Path(filename).stem, pages, source_kind="pdf")
     return JSONResponse(meta)
 
 
 @app.post("/api/text")
-async def upload_text(req: TextUploadRequest) -> JSONResponse:
+async def upload_text(
+    req: TextUploadRequest, user: dict[str, Any] = Depends(auth.get_current_user)
+) -> JSONResponse:
     pages = build_text_pages(req.text)
-    meta = _store_doc(req.title.strip() or "Pasted Text", pages, source_kind="text")
+    meta = _store_doc(user["id"], req.title.strip() or "Pasted Text", pages, source_kind="text")
     return JSONResponse(meta)
 
 
 @app.post("/api/sample")
-async def load_sample() -> JSONResponse:
+async def load_sample(user: dict[str, Any] = Depends(auth.get_current_user)) -> JSONResponse:
     path = await asyncio.to_thread(ensure_sample_pdf, SAMPLE_PDF_PATH)
     pdf_bytes = path.read_bytes()
     pages = await asyncio.to_thread(extract_pdf_pages, pdf_bytes)
-    meta = _store_doc("Mornings in the Misty Hills", pages, source_kind="sample")
+    meta = _store_doc(user["id"], "Mornings in the Misty Hills", pages, source_kind="sample")
     return JSONResponse(meta)
 
 
-def _should_translate(src_code: str, target_info: dict[str, Any], user_wants_translate: bool) -> bool:
-    if not user_wants_translate:
-        return False
-    tx_code = target_info.get("tx_code")
-    if not tx_code:
-        return False
-    src_base = (src_code or "en").split("-")[0].lower()
-    tgt_base = tx_code.split("-")[0].lower()
-    return src_base != tgt_base
+# ---------- Conversion Job Pipeline (Protected & Per-User) ----------
 
-
-async def _run_conversion_job(job_id: str, doc: dict[str, Any], req: ConvertRequest, lang_info: dict[str, Any]) -> None:
+async def _run_conversion_job(
+    job_id: str, user_id: str, doc: dict[str, Any], req: ConvertRequest, lang_info: dict[str, Any]
+) -> None:
     job = JOBS[job_id]
     try:
         page_from = max(1, req.page_from)
@@ -185,7 +333,6 @@ async def _run_conversion_job(job_id: str, doc: dict[str, Any], req: ConvertRequ
         if not selected_paras:
             raise ValueError("Selected pages contain no readable text.")
 
-        # Cap single conversion politely at ~6,000 words so audio builds swiftly
         word_budget = 6000
         trimmed_paras: list[dict[str, Any]] = []
         used_words = 0
@@ -206,7 +353,6 @@ async def _run_conversion_job(job_id: str, doc: dict[str, Any], req: ConvertRequ
         voice_id = req.voice_id if req.voice_id in valid_voice_ids else voices[0]["id"]
         voice_label = next((v["label"] for v in voices if v["id"] == voice_id), voice_id)
 
-        # Stage 1: Translate if needed
         enriched: list[dict[str, Any]] = []
         total_p = len(selected_paras)
         if do_tx:
@@ -221,7 +367,6 @@ async def _run_conversion_job(job_id: str, doc: dict[str, Any], req: ConvertRequ
                 )
                 spoken = None
                 if roman_tx_code:
-                    # E.g. Santali Ol Chiki for display, Santali Latin for speech
                     spoken = await asyncio.to_thread(
                         translate_text, item["original"], src_code, roman_tx_code, tx_provider
                     )
@@ -247,7 +392,6 @@ async def _run_conversion_job(job_id: str, doc: dict[str, Any], req: ConvertRequ
                 )
             job["progress"] = 45
 
-        # Stage 2: Synthesize MP3 + word timings
         job["stage"] = f"Generating {lang_info['name']} audio…"
 
         def _tts_progress(cur: int, tot: int, msg: str) -> None:
@@ -303,27 +447,7 @@ async def _run_conversion_job(job_id: str, doc: dict[str, Any], req: ConvertRequ
             "created_at": time.time(),
         }
 
-        (JOBS_DIR / f"{job_id}.json").write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
-
-        # Update persistent history summary
-        history = _load_history()
-        summary = {
-            "job_id": job_id,
-            "title": result["title"],
-            "source_lang_name": result["source_lang"]["name"],
-            "target_lang_code": result["target_lang"]["code"],
-            "target_lang_name": result["target_lang"]["name"],
-            "target_lang_native": result["target_lang"]["native"],
-            "was_translated": do_tx,
-            "voice_label": voice_label,
-            "duration": total_dur,
-            "file_size": file_size,
-            "word_count": result["word_count"],
-            "created_at": result["created_at"],
-        }
-        history = [h for h in history if h.get("job_id") != job_id]
-        history.insert(0, summary)
-        _save_history(history)
+        db.save_conversion(user_id, result)
 
         job["status"] = "done"
         job["progress"] = 100
@@ -338,8 +462,14 @@ async def _run_conversion_job(job_id: str, doc: dict[str, Any], req: ConvertRequ
 
 
 @app.post("/api/convert")
-async def start_conversion(req: ConvertRequest) -> JSONResponse:
-    doc = _load_doc(req.doc_id)
+async def start_conversion(
+    req: ConvertRequest, user: dict[str, Any] = Depends(auth.get_current_user)
+) -> JSONResponse:
+    safe_doc_id = re.sub(r"[^a-zA-Z0-9]", "", req.doc_id)
+    doc = db.get_user_document(safe_doc_id, user["id"])
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found. Please upload it again.")
+
     try:
         lang_info = get_language(req.target_lang)
     except ValueError as exc:
@@ -347,7 +477,6 @@ async def start_conversion(req: ConvertRequest) -> JSONResponse:
 
     src_code = (doc.get("detected_language") or {}).get("code", "en")
     if lang_info.get("mode") == "audio_only" and req.translate and src_code.split("-")[0] != lang_info["code"]:
-        # Only block when user wants translation into an audio-only language from a different script
         if src_code not in ("hi", "brx"):
             raise HTTPException(
                 status_code=400,
@@ -357,25 +486,28 @@ async def start_conversion(req: ConvertRequest) -> JSONResponse:
     job_id = uuid.uuid4().hex[:12]
     JOBS[job_id] = {
         "job_id": job_id,
+        "user_id": user["id"],
         "status": "running",
         "progress": 5,
         "stage": "Preparing document…",
         "error": None,
         "result": None,
     }
-    asyncio.create_task(_run_conversion_job(job_id, doc, req, lang_info))
+    asyncio.create_task(_run_conversion_job(job_id, user["id"], doc, req, lang_info))
     return JSONResponse({"job_id": job_id})
 
 
 @app.get("/api/jobs/{job_id}")
-async def get_job(job_id: str) -> JSONResponse:
+async def get_job(job_id: str, user: dict[str, Any] = Depends(auth.get_current_user)) -> JSONResponse:
     safe_id = re.sub(r"[^a-zA-Z0-9]", "", job_id)
     if safe_id in JOBS:
-        return JSONResponse(JOBS[safe_id])
-    # Fallback to completed job stored on disk
-    disk_path = JOBS_DIR / f"{safe_id}.json"
-    if disk_path.exists():
-        result = json.loads(disk_path.read_text(encoding="utf-8"))
+        job = JOBS[safe_id]
+        if job.get("user_id") != user["id"]:
+            raise HTTPException(status_code=404, detail="Conversion job not found.")
+        return JSONResponse({k: v for k, v in job.items() if k != "user_id"})
+
+    result = db.get_user_conversion(safe_id, user["id"])
+    if result:
         return JSONResponse(
             {"job_id": safe_id, "status": "done", "progress": 100, "stage": "Ready to listen!", "result": result}
         )
@@ -383,37 +515,38 @@ async def get_job(job_id: str) -> JSONResponse:
 
 
 @app.get("/api/audio/{job_id}")
-async def stream_audio(job_id: str) -> FileResponse:
+async def stream_audio(job_id: str, user: dict[str, Any] = Depends(auth.get_current_user)) -> FileResponse:
     safe_id = re.sub(r"[^a-zA-Z0-9]", "", job_id)
+    result = db.get_user_conversion(safe_id, user["id"])
+    if not result:
+        raise HTTPException(status_code=404, detail="Audio file not found.")
     audio_path = AUDIO_DIR / f"{safe_id}.mp3"
     if not audio_path.exists():
-        raise HTTPException(status_code=404, detail="Audio file not found.")
+        raise HTTPException(status_code=404, detail="Audio file is no longer available on disk.")
     return FileResponse(audio_path, media_type="audio/mpeg")
 
 
 @app.get("/api/download/{job_id}")
-async def download_audio(job_id: str) -> FileResponse:
+async def download_audio(job_id: str, user: dict[str, Any] = Depends(auth.get_current_user)) -> FileResponse:
     safe_id = re.sub(r"[^a-zA-Z0-9]", "", job_id)
-    audio_path = AUDIO_DIR / f"{safe_id}.mp3"
-    job_path = JOBS_DIR / f"{safe_id}.json"
-    if not audio_path.exists():
+    result = db.get_user_conversion(safe_id, user["id"])
+    if not result:
         raise HTTPException(status_code=404, detail="Audio file not found.")
-    filename = f"vaniread_{safe_id}.mp3"
-    if job_path.exists():
-        data = json.loads(job_path.read_text(encoding="utf-8"))
-        filename = data.get("download_name") or filename
+    audio_path = AUDIO_DIR / f"{safe_id}.mp3"
+    if not audio_path.exists():
+        raise HTTPException(status_code=404, detail="Audio file is no longer available on disk.")
+    filename = result.get("download_name") or f"vaniread_{safe_id}.mp3"
     return FileResponse(audio_path, media_type="audio/mpeg", filename=filename)
 
 
 @app.get("/api/srt/{job_id}")
-async def download_srt(job_id: str) -> PlainTextResponse:
+async def download_srt(job_id: str, user: dict[str, Any] = Depends(auth.get_current_user)) -> PlainTextResponse:
     safe_id = re.sub(r"[^a-zA-Z0-9]", "", job_id)
-    job_path = JOBS_DIR / f"{safe_id}.json"
-    if not job_path.exists():
+    result = db.get_user_conversion(safe_id, user["id"])
+    if not result:
         raise HTTPException(status_code=404, detail="Transcript not found.")
-    data = json.loads(job_path.read_text(encoding="utf-8"))
-    srt_text = build_srt(data.get("paragraphs") or [])
-    base = Path(data.get("download_name") or f"vaniread_{safe_id}.mp3").stem
+    srt_text = build_srt(result.get("paragraphs") or [])
+    base = Path(result.get("download_name") or f"vaniread_{safe_id}.mp3").stem
     return PlainTextResponse(
         content=srt_text,
         media_type="text/plain; charset=utf-8",
@@ -421,25 +554,51 @@ async def download_srt(job_id: str) -> PlainTextResponse:
     )
 
 
+# ---------- Per-User Private History (View / Edit / Delete) ----------
+
 @app.get("/api/history")
-async def get_history() -> JSONResponse:
-    items = _load_history()
-    # Keep only entries whose audio still exists
-    alive = [h for h in items if (AUDIO_DIR / f"{h['job_id']}.mp3").exists()]
-    if len(alive) != len(items):
-        _save_history(alive)
+async def get_history(user: dict[str, Any] = Depends(auth.get_current_user)) -> JSONResponse:
+    items = db.list_user_conversions(user["id"])
+    alive = []
+    for item in items:
+        if (AUDIO_DIR / f"{item['job_id']}.mp3").exists():
+            alive.append(item)
+        else:
+            db.delete_user_conversion(item["job_id"], user["id"])
     return JSONResponse({"items": alive})
 
 
-@app.delete("/api/history/{job_id}")
-async def delete_history_item(job_id: str) -> JSONResponse:
+@app.patch("/api/history/{job_id}")
+async def edit_history_item(
+    job_id: str, req: HistoryUpdateRequest, user: dict[str, Any] = Depends(auth.get_current_user)
+) -> JSONResponse:
     safe_id = re.sub(r"[^a-zA-Z0-9]", "", job_id)
-    for p in (AUDIO_DIR / f"{safe_id}.mp3", JOBS_DIR / f"{safe_id}.json"):
-        if p.exists():
-            p.unlink()
+    new_title = req.title.strip()
+    if not new_title:
+        raise HTTPException(status_code=400, detail="Title cannot be empty.")
+
+    existing = db.get_user_conversion(safe_id, user["id"])
+    if not existing:
+        raise HTTPException(status_code=404, detail="History item not found.")
+
+    lang_code = (existing.get("target_lang") or {}).get("code", "audio")
+    new_download_name = f"{_safe_filename(new_title)}_{lang_code}.mp3"
+    updated = db.update_user_conversion_title(safe_id, user["id"], new_title, new_download_name)
+    if not updated:
+        raise HTTPException(status_code=404, detail="History item not found.")
+    return JSONResponse({"item": updated})
+
+
+@app.delete("/api/history/{job_id}")
+async def delete_history_item(job_id: str, user: dict[str, Any] = Depends(auth.get_current_user)) -> JSONResponse:
+    safe_id = re.sub(r"[^a-zA-Z0-9]", "", job_id)
+    deleted = db.delete_user_conversion(safe_id, user["id"])
+    if not deleted:
+        raise HTTPException(status_code=404, detail="History item not found.")
+    audio_path = AUDIO_DIR / f"{safe_id}.mp3"
+    if audio_path.exists():
+        audio_path.unlink()
     JOBS.pop(safe_id, None)
-    history = [h for h in _load_history() if h.get("job_id") != safe_id]
-    _save_history(history)
     return JSONResponse({"deleted": safe_id})
 
 

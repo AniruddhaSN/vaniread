@@ -39,20 +39,93 @@
           <button type="button" class="theme-btn" data-theme-choice="night" title="Night dark theme">Night</button>
         </div>
 
-        <button type="button" class="btn btn-ghost" id="open-history-btn" aria-label="Open saved audio library">
+        <button type="button" class="btn btn-ghost" id="open-history-btn" aria-label="Open my private audio library" hidden>
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/>
           </svg>
-          <span>Library</span>
+          <span>My Library</span>
           <span class="count-badge" id="history-count">0</span>
+        </button>
+
+        <button type="button" class="user-pill" id="user-pill-btn" hidden title="Account &amp; Sign out">
+          <span class="user-avatar" id="user-avatar">U</span>
+          <span class="user-pill-name" id="user-pill-name">Account</span>
         </button>
       </div>
     </div>
   </header>
 
   <main class="main-shell">
+    <!-- AUTH GATE: Required Email or Mobile Number OTP Verification -->
+    <section class="auth-view" id="auth-view" hidden aria-label="Sign in to VaniRead">
+      <div class="auth-card">
+        <div class="auth-head">
+          <div class="auth-logo" aria-hidden="true">
+            <svg viewBox="0 0 28 28" width="28" height="28" fill="none">
+              <rect width="28" height="28" rx="8" fill="currentColor" opacity="0.14"/>
+              <path d="M8.5 14v-2.2M12 17.2v-6.4M15.5 18.8V9.2M19 15.8v-3.6" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>
+            </svg>
+          </div>
+          <h1 class="auth-title">Sign in to VaniRead</h1>
+          <p class="auth-subtitle">Verify with your email or mobile number. Your PDFs, history, and MP3 files stay strictly private to your account.</p>
+        </div>
+
+        <div class="auth-notice" id="auth-config-notice" hidden></div>
+
+        <!-- Step 1: Choose Email or Phone & Send Code -->
+        <div id="auth-step-request">
+          <div class="segmented auth-tabs" role="tablist" aria-label="Verification method">
+            <button type="button" class="seg-btn active" id="auth-tab-email" role="tab" aria-selected="true">Email</button>
+            <button type="button" class="seg-btn" id="auth-tab-phone" role="tab" aria-selected="false">Mobile Number</button>
+          </div>
+
+          <div class="field-group" id="auth-email-group">
+            <label class="field-label" for="auth-email-input">Email address</label>
+            <input type="email" id="auth-email-input" class="text-input" placeholder="you@example.com" autocomplete="email" inputmode="email" />
+          </div>
+
+          <div class="field-group" id="auth-phone-group" hidden>
+            <label class="field-label" for="auth-phone-input">Mobile number (India +91 or international)</label>
+            <input type="tel" id="auth-phone-input" class="text-input" placeholder="9876543210 or +919876543210" autocomplete="tel" inputmode="tel" />
+            <p class="field-hint">10-digit Indian numbers automatically use +91.</p>
+          </div>
+
+          <button type="button" class="btn btn-primary btn-convert" id="send-otp-btn">Send Verification Code</button>
+        </div>
+
+        <!-- Step 2: Enter 6-Digit Verification Code -->
+        <div id="auth-step-verify" hidden>
+          <p class="verify-sent-text" id="verify-sent-text">We sent a 6-digit code to your account.</p>
+
+          <div class="demo-otp-box" id="demo-otp-box" hidden>
+            <span>Test mode (no SMS/email key connected yet). Your code:</span>
+            <strong id="demo-otp-value">000000</strong>
+          </div>
+
+          <div class="field-group">
+            <label class="field-label" for="otp-code-input">6-digit verification code</label>
+            <input type="text" id="otp-code-input" class="text-input otp-input" placeholder="• • • • • •" maxlength="6" inputmode="numeric" autocomplete="one-time-code" />
+          </div>
+
+          <div class="field-group">
+            <label class="field-label" for="auth-name-input">Your name <span class="optional-tag">(optional)</span></label>
+            <input type="text" id="auth-name-input" class="text-input" placeholder="e.g. Ananya" maxlength="60" autocomplete="name" />
+          </div>
+
+          <button type="button" class="btn btn-primary btn-convert" id="verify-otp-btn">Verify &amp; Open VaniRead</button>
+
+          <div class="auth-verify-links">
+            <button type="button" class="link-btn" id="resend-otp-btn">Resend code</button>
+            <button type="button" class="link-btn" id="change-identifier-btn">Change email / number</button>
+          </div>
+        </div>
+
+        <div class="error-box" id="auth-error-box" hidden role="alert"></div>
+      </div>
+    </section>
+
     <!-- STUDIO VIEW: Upload & Language Settings -->
-    <section class="studio-view" id="studio-view" aria-label="Convert PDF to MP3 audio">
+    <section class="studio-view" id="studio-view" hidden aria-label="Convert PDF to MP3 audio">
       <div class="studio-hero">
         <h1 class="hero-title">Listen to any PDF in your language</h1>
         <p class="hero-subtitle">Upload a document, pick any of India's 22 scheduled languages or global languages, translate automatically, and follow every spoken word highlighted in sync.</p>
@@ -310,12 +383,21 @@
 
   <!-- Library Slide-Over Drawer -->
   <div class="drawer-backdrop" id="drawer-backdrop" hidden></div>
-  <aside class="drawer" id="history-drawer" hidden aria-label="Saved audio library">
+  <aside class="drawer" id="history-drawer" hidden aria-label="My private audio library">
     <div class="drawer-header">
-      <h2>Saved Library</h2>
+      <h2>My Private Library</h2>
       <button type="button" class="icon-btn" id="close-history-btn" aria-label="Close library">✕</button>
     </div>
-    <p class="drawer-sub">Re-open past conversions to read along or download their MP3 files anytime.</p>
+
+    <div class="drawer-account" id="drawer-account">
+      <div class="drawer-account-info">
+        <strong id="drawer-user-name">Account</strong>
+        <span id="drawer-user-id">verified</span>
+      </div>
+      <button type="button" class="btn btn-ghost btn-sm" id="logout-btn">Sign out</button>
+    </div>
+
+    <p class="drawer-sub">Only you can view, rename, download MP3, or delete your saved conversions.</p>
     <div class="history-list" id="history-list"></div>
   </aside>
 

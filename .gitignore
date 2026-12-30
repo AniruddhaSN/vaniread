@@ -10,3 +10,5 @@ data/docs/
 data/jobs/
 data/history.json
 data/sample_misty_hills.pdf
+data/vaniread.db*
+data/.secret_key

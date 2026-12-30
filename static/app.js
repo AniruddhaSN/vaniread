@@ -1,18 +1,26 @@
-/* VaniRead Frontend Logic — Upload, Searchable Languages, Synced Word Highlighting & Player */
+/* VaniRead Frontend Logic — OTP Login, Upload, Languages, Synced Highlighting, Private History (View/Edit/Delete/MP3) */
 
 const state = {
+  user: null,
+  authConfig: null,
+  authMethod: "email", // email | phone
+  pendingIdentifier: "",
+  resendTimer: null,
+  resendLeft: 0,
   languages: [],
   doc: null,
   targetLang: "kn",
   speed: 1.0,
   result: null,
-  displayMode: "translated", // translated | side | original
+  displayMode: "translated",
   fontSizeRem: 1.32,
   autoScroll: true,
-  wordsFlat: [], // [{ id, start, end, el }]
+  wordsFlat: [],
   activeWordIdx: -1,
   pollTimer: null,
   rafId: null,
+  editingJobId: null,
+  deletingJobId: null,
 };
 
 const QUICK_CODES = ["kn", "hi", "ta", "te", "ml", "mr", "bn", "gu", "pa", "en-IN"];
@@ -46,6 +54,10 @@ function getLang(code) {
   return state.languages.find((l) => l.code === code) || state.languages[0];
 }
 
+function escapeHtml(s) {
+  return String(s || "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
 async function parseJsonSafe(res, fallbackMsg) {
   const ct = res.headers.get("content-type") || "";
   if (ct.includes("application/json")) {
@@ -55,8 +67,28 @@ async function parseJsonSafe(res, fallbackMsg) {
   throw new Error(text && text.length < 180 ? text : fallbackMsg);
 }
 
+async function apiFetch(url, options = {}) {
+  const res = await fetch(url, { credentials: "same-origin", ...options });
+  if (res.status === 401 && !url.startsWith("/api/auth/")) {
+    showAuthView("Your session ended. Please verify again to continue.");
+    throw new Error("Please sign in to continue.");
+  }
+  return res;
+}
+
 function setError(msg) {
   const box = $("error-box");
+  if (!msg) {
+    box.hidden = true;
+    box.textContent = "";
+    return;
+  }
+  box.textContent = msg;
+  box.hidden = false;
+}
+
+function setAuthError(msg) {
+  const box = $("auth-error-box");
   if (!msg) {
     box.hidden = true;
     box.textContent = "";
@@ -75,10 +107,239 @@ function applyTheme(theme) {
   });
 }
 
+/* ---------- Auth Gate & OTP Flow ---------- */
+function setAuthMethod(method) {
+  state.authMethod = method;
+  const isEmail = method === "email";
+  $("auth-tab-email").classList.toggle("active", isEmail);
+  $("auth-tab-email").setAttribute("aria-selected", String(isEmail));
+  $("auth-tab-phone").classList.toggle("active", !isEmail);
+  $("auth-tab-phone").setAttribute("aria-selected", String(!isEmail));
+  $("auth-email-group").hidden = !isEmail;
+  $("auth-phone-group").hidden = isEmail;
+  setAuthError("");
+  updateAuthConfigNotice();
+}
+
+function updateAuthConfigNotice() {
+  const notice = $("auth-config-notice");
+  const cfg = state.authConfig;
+  if (!cfg) {
+    notice.hidden = true;
+    return;
+  }
+  if (cfg.email_configured && cfg.sms_configured) {
+    notice.hidden = true;
+    return;
+  }
+  if (cfg.allow_demo_otp) {
+    notice.hidden = false;
+    notice.textContent = "Preview mode is active: if real email/SMS isn't connected yet, your 6-digit code will appear right on screen.";
+    return;
+  }
+  if (state.authMethod === "email" && !cfg.email_configured) {
+    notice.hidden = false;
+    notice.textContent = cfg.sms_configured
+      ? "Email codes aren't set up yet. Please switch to Mobile Number to sign in."
+      : "Verification sender isn't connected yet. The app owner needs to add Email (Resend/SMTP) or SMS (Fast2SMS/Twilio) keys in Render.";
+  } else if (state.authMethod === "phone" && !cfg.sms_configured) {
+    notice.hidden = false;
+    notice.textContent = cfg.email_configured
+      ? "SMS codes aren't set up yet. Please switch to Email to sign in."
+      : "Verification sender isn't connected yet. The app owner needs to add SMS (Fast2SMS/Twilio) or Email (Resend/SMTP) keys in Render.";
+  } else {
+    notice.hidden = true;
+  }
+}
+
+function showAuthView(message = "") {
+  state.user = null;
+  clearInterval(state.pollTimer);
+  const audio = $("audio-el");
+  if (audio) audio.pause();
+  cancelAnimationFrame(state.rafId);
+  closeDrawer();
+
+  $("auth-view").hidden = false;
+  $("studio-view").hidden = true;
+  $("reader-view").hidden = true;
+  $("player-bar").hidden = true;
+  $("open-history-btn").hidden = true;
+  $("user-pill-btn").hidden = true;
+
+  $("auth-step-request").hidden = false;
+  $("auth-step-verify").hidden = true;
+  $("demo-otp-box").hidden = true;
+  $("otp-code-input").value = "";
+  setAuthError(message);
+  updateAuthConfigNotice();
+}
+
+function showSignedInApp(user) {
+  state.user = user;
+  const label = user.display_name || user.identifier_masked || "Account";
+  const initial = (label.replace(/[^a-zA-Z0-9]/g, "")[0] || "U").toUpperCase();
+  $("user-avatar").textContent = initial;
+  $("user-pill-name").textContent = label;
+  $("drawer-user-name").textContent = label;
+  $("drawer-user-id").textContent = user.identifier_masked || user.identifier;
+
+  $("auth-view").hidden = true;
+  $("studio-view").hidden = false;
+  $("open-history-btn").hidden = false;
+  $("user-pill-btn").hidden = false;
+  setAuthError("");
+  window.scrollTo({ top: 0, behavior: "instant" });
+
+  loadLanguages();
+  loadHistory();
+}
+
+function startResendCountdown(seconds) {
+  clearInterval(state.resendTimer);
+  state.resendLeft = seconds;
+  const btn = $("resend-otp-btn");
+  const render = () => {
+    if (state.resendLeft <= 0) {
+      btn.disabled = false;
+      btn.textContent = "Resend code";
+      clearInterval(state.resendTimer);
+    } else {
+      btn.disabled = true;
+      btn.textContent = `Resend in ${state.resendLeft}s`;
+      state.resendLeft -= 1;
+    }
+  };
+  render();
+  state.resendTimer = setInterval(render, 1000);
+}
+
+async function handleSendOtp() {
+  setAuthError("");
+  const raw = state.authMethod === "email"
+    ? $("auth-email-input").value.trim()
+    : $("auth-phone-input").value.trim();
+
+  if (!raw) {
+    setAuthError(state.authMethod === "email" ? "Please enter your email address." : "Please enter your mobile number.");
+    return;
+  }
+
+  const btn = $("send-otp-btn");
+  btn.disabled = true;
+  btn.textContent = "Sending code…";
+  try {
+    const res = await fetch("/api/auth/send-otp", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ identifier: raw, type: state.authMethod }),
+    });
+    const data = await parseJsonSafe(res, "Could not send verification code.");
+    if (!res.ok) throw new Error(data.detail || "Could not send verification code.");
+
+    state.pendingIdentifier = data.identifier;
+    $("auth-step-request").hidden = true;
+    $("auth-step-verify").hidden = false;
+
+    const where = data.type === "email" ? "email" : "mobile number";
+    $("verify-sent-text").textContent = data.delivery_mode === "demo"
+      ? `Enter the 6-digit code below to verify your ${where} (${data.identifier_masked}).`
+      : `We sent a 6-digit verification code to your ${where} (${data.identifier_masked}).`;
+
+    if (data.demo_code) {
+      $("demo-otp-value").textContent = data.demo_code;
+      $("demo-otp-box").hidden = false;
+    } else {
+      $("demo-otp-box").hidden = true;
+    }
+
+    startResendCountdown(data.cooldown_seconds || 45);
+    setTimeout(() => $("otp-code-input").focus(), 40);
+  } catch (err) {
+    setAuthError(err.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Send Verification Code";
+  }
+}
+
+async function handleVerifyOtp() {
+  setAuthError("");
+  const code = $("otp-code-input").value.replace(/\D/g, "");
+  if (code.length !== 6) {
+    setAuthError("Please enter the 6-digit verification code.");
+    return;
+  }
+  const btn = $("verify-otp-btn");
+  btn.disabled = true;
+  btn.textContent = "Verifying…";
+  try {
+    const res = await fetch("/api/auth/verify-otp", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        identifier: state.pendingIdentifier,
+        type: state.authMethod,
+        code,
+        display_name: $("auth-name-input").value.trim(),
+      }),
+    });
+    const data = await parseJsonSafe(res, "Verification failed.");
+    if (!res.ok) throw new Error(data.detail || "Verification failed.");
+
+    clearInterval(state.resendTimer);
+    showToast("Verified! Welcome to VaniRead.");
+    showSignedInApp(data.user);
+  } catch (err) {
+    setAuthError(err.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Verify & Open VaniRead";
+  }
+}
+
+async function handleLogout() {
+  try {
+    await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin" });
+  } catch {
+    // ignore network issues on logout
+  }
+  state.doc = null;
+  state.result = null;
+  clearLoadedDoc();
+  showAuthView("");
+  showToast("Signed out.");
+}
+
+async function bootstrapAuth() {
+  try {
+    const cfgRes = await fetch("/api/auth/config", { credentials: "same-origin" });
+    if (cfgRes.ok) state.authConfig = await cfgRes.json();
+  } catch {
+    // ignore
+  }
+  try {
+    const meRes = await fetch("/api/auth/me", { credentials: "same-origin" });
+    if (meRes.ok) {
+      const data = await meRes.json();
+      if (data.user) {
+        showSignedInApp(data.user);
+        return;
+      }
+    }
+  } catch {
+    // fall through to auth gate
+  }
+  showAuthView("");
+}
+
 /* ---------- Languages ---------- */
 async function loadLanguages() {
+  if (state.languages.length) return;
   const res = await fetch("/api/languages");
-  const data = await res.json();
+  const data = await parseJsonSafe(res, "Could not load languages.");
   state.languages = data.languages || [];
   renderQuickLangs();
   renderLangDropdown("");
@@ -117,7 +378,7 @@ function renderLangDropdown(query) {
   });
 
   if (!matches.length) {
-    list.innerHTML = `<div class="history-empty">No languages match "${query}".</div>`;
+    list.innerHTML = `<div class="history-empty">No languages match "${escapeHtml(query)}".</div>`;
     return;
   }
 
@@ -166,7 +427,6 @@ function selectLanguage(code) {
   $("selected-badge").textContent = lang.badge;
   $("voice-note").textContent = lang.note || "";
 
-  // Populate voice options
   const voiceSel = $("voice-select");
   voiceSel.innerHTML = "";
   for (const v of lang.voices || []) {
@@ -176,7 +436,6 @@ function selectLanguage(code) {
     voiceSel.appendChild(opt);
   }
 
-  // Highlight quick chips & dropdown options
   document.querySelectorAll(".lang-chip").forEach((c) => {
     c.classList.toggle("active", c.dataset.code === lang.code);
   });
@@ -307,7 +566,7 @@ async function handlePdfUpload(file) {
   const origHtml = dropTitle.innerHTML;
   dropTitle.textContent = "Reading PDF…";
   try {
-    const res = await fetch("/api/upload", { method: "POST", body: fd });
+    const res = await apiFetch("/api/upload", { method: "POST", body: fd });
     const data = await parseJsonSafe(res, "Could not read PDF.");
     if (!res.ok) throw new Error(data.detail || "Could not read PDF.");
     showLoadedDoc(data);
@@ -323,7 +582,7 @@ async function handleLoadSample() {
   const btn = $("load-sample-btn");
   btn.disabled = true;
   try {
-    const res = await fetch("/api/sample", { method: "POST" });
+    const res = await apiFetch("/api/sample", { method: "POST" });
     const data = await parseJsonSafe(res, "Could not load sample PDF.");
     if (!res.ok) throw new Error(data.detail || "Could not load sample PDF.");
     showLoadedDoc(data);
@@ -343,7 +602,7 @@ async function handleUseText() {
   }
   setError("");
   try {
-    const res = await fetch("/api/text", {
+    const res = await apiFetch("/api/text", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ title, text }),
@@ -378,7 +637,7 @@ async function startConversion() {
   };
 
   try {
-    const res = await fetch("/api/convert", {
+    const res = await apiFetch("/api/convert", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
@@ -397,8 +656,8 @@ function pollJob(jobId) {
   clearInterval(state.pollTimer);
   const check = async () => {
     try {
-      const res = await fetch(`/api/jobs/${jobId}`);
-      const job = await res.json();
+      const res = await apiFetch(`/api/jobs/${jobId}`);
+      const job = await parseJsonSafe(res, "Lost track of conversion job.");
       if (!res.ok) throw new Error(job.detail || "Lost track of conversion job.");
 
       $("progress-stage").textContent = job.stage || "Working…";
@@ -451,7 +710,6 @@ function openReader(result) {
   $("bar-download-mp3").download = result.download_name;
   $("top-download-srt").href = result.srt_url;
 
-  // Toggle side-by-side button visibility if document wasn't translated
   const sideBtn = document.querySelector('[data-display-mode="side"]');
   const origBtn = document.querySelector('[data-display-mode="original"]');
   sideBtn.hidden = !result.was_translated;
@@ -460,10 +718,8 @@ function openReader(result) {
     state.displayMode = "translated";
   }
   updateDisplayModeButtons();
-
   renderReadingSheet();
 
-  // Setup audio element
   const audio = $("audio-el");
   audio.src = result.audio_url;
   audio.playbackRate = 1.0;
@@ -532,12 +788,7 @@ function renderReadingSheet() {
         if (idx < words.length - 1) {
           targetWrap.appendChild(document.createTextNode(" "));
         }
-        state.wordsFlat.push({
-          id: w.id,
-          start: w.start,
-          end: w.end,
-          el: span,
-        });
+        state.wordsFlat.push({ id: w.id, start: w.start, end: w.end, el: span });
       });
       return targetWrap;
     };
@@ -547,6 +798,7 @@ function renderReadingSheet() {
       row.className = "para-block side-grid";
       const origDiv = document.createElement("div");
       origDiv.className = "para-orig";
+      origDiv.dir = "auto";
       origDiv.textContent = para.original;
       row.appendChild(buildWordSpanGroup());
       row.appendChild(origDiv);
@@ -559,7 +811,6 @@ function renderReadingSheet() {
     }
   }
 
-  // Re-apply highlight at current playback timestamp
   highlightAtTime($("audio-el").currentTime || 0, false);
 }
 
@@ -567,17 +818,13 @@ function seekToWord(sec) {
   const audio = $("audio-el");
   audio.currentTime = Math.max(0, sec);
   highlightAtTime(audio.currentTime, false);
-  if (audio.paused) {
-    audio.play().catch(() => {});
-  }
+  if (audio.paused) audio.play().catch(() => {});
 }
 
 function findWordIndexAtTime(t) {
   const arr = state.wordsFlat;
   if (!arr.length) return -1;
-  let lo = 0;
-  let hi = arr.length - 1;
-  let candidate = -1;
+  let lo = 0, hi = arr.length - 1, candidate = -1;
   while (lo <= hi) {
     const mid = (lo + hi) >> 1;
     if (arr[mid].start <= t) {
@@ -597,20 +844,13 @@ function highlightAtTime(t, allowScroll = true) {
   if (idx === state.activeWordIdx) return;
 
   const prev = state.activeWordIdx;
-  if (prev >= 0 && prev < arr.length) {
-    arr[prev].el.classList.remove("word-active");
-  }
-  // Update past styling cleanly around jump range
+  if (prev >= 0 && prev < arr.length) arr[prev].el.classList.remove("word-active");
   if (Math.abs(idx - prev) > 1 || prev === -1) {
-    for (let i = 0; i < arr.length; i++) {
-      arr[i].el.classList.toggle("word-past", idx >= 0 && i < idx);
-    }
+    for (let i = 0; i < arr.length; i++) arr[i].el.classList.toggle("word-past", idx >= 0 && i < idx);
   } else if (idx > prev && prev >= 0) {
     arr[prev].el.classList.add("word-past");
   } else if (idx < prev && idx >= 0) {
-    for (let i = idx; i <= prev; i++) {
-      arr[i].el.classList.remove("word-past");
-    }
+    for (let i = idx; i <= prev; i++) arr[i].el.classList.remove("word-past");
   }
 
   state.activeWordIdx = idx;
@@ -620,9 +860,7 @@ function highlightAtTime(t, allowScroll = true) {
     el.classList.add("word-active");
     if (allowScroll && state.autoScroll) {
       const rect = el.getBoundingClientRect();
-      const topBound = 110;
-      const bottomBound = window.innerHeight - 130;
-      if (rect.top < topBound || rect.bottom > bottomBound) {
+      if (rect.top < 110 || rect.bottom > window.innerHeight - 130) {
         el.scrollIntoView({ behavior: "smooth", block: "center" });
       }
     }
@@ -647,6 +885,7 @@ function setPlayingUI(isPlaying) {
 }
 
 function backToStudio() {
+  if (!state.user) return;
   const audio = $("audio-el");
   audio.pause();
   cancelAnimationFrame(state.rafId);
@@ -656,58 +895,139 @@ function backToStudio() {
   window.scrollTo({ top: 0, behavior: "smooth" });
 }
 
-/* ---------- Library History Drawer ---------- */
+/* ---------- Private Library History (View / Edit / Delete / MP3) ---------- */
 async function loadHistory() {
+  if (!state.user) return;
   try {
-    const res = await fetch("/api/history");
-    const data = await res.json();
+    const res = await apiFetch("/api/history");
+    const data = await parseJsonSafe(res, "Could not load library.");
     const items = data.items || [];
     $("history-count").textContent = String(items.length);
     const list = $("history-list");
     list.innerHTML = "";
     if (!items.length) {
-      list.innerHTML = `<div class="history-empty">Your converted MP3s will appear here for easy replay and download.</div>`;
+      list.innerHTML = `<div class="history-empty">Your private converted MP3s will appear here. Only you can see them.</div>`;
       return;
     }
+
     for (const item of items) {
       const card = document.createElement("div");
       card.className = "history-card";
       const langDesc = item.was_translated
         ? `${item.source_lang_name} → ${item.target_lang_name}`
         : item.target_lang_name;
+
+      const isEditing = state.editingJobId === item.job_id;
+      const isDeleting = state.deletingJobId === item.job_id;
+
       card.innerHTML = `
         <h3 class="history-title">${escapeHtml(item.title)}</h3>
         <p class="history-meta">${escapeHtml(langDesc)} (${escapeHtml(item.target_lang_native)}) · ${fmtTime(item.duration)} · ${fmtSize(item.file_size)}</p>
         <div class="history-actions">
-          <button type="button" class="btn btn-primary btn-sm" data-open="${item.job_id}">Listen &amp; Read</button>
-          <a class="btn btn-secondary btn-sm" href="/api/download/${item.job_id}" download>MP3</a>
-          <button type="button" class="btn btn-ghost btn-sm" data-del="${item.job_id}">Delete</button>
+          <button type="button" class="btn btn-primary btn-sm" data-open="${item.job_id}">Listen</button>
+          <a class="btn btn-secondary btn-sm" href="${item.download_url}" download="${escapeHtml(item.download_name || '')}">Download MP3</a>
+          <button type="button" class="btn btn-ghost btn-sm" data-edit="${item.job_id}">Edit</button>
+          <button type="button" class="btn btn-ghost btn-sm" data-del-ask="${item.job_id}">Delete</button>
         </div>
+        ${isEditing ? `
+          <div class="history-edit-row">
+            <input type="text" class="text-input" maxlength="120" data-edit-input="${item.job_id}" value="${escapeHtml(item.title)}" />
+            <div class="history-row-btns">
+              <button type="button" class="btn btn-primary btn-sm" data-edit-save="${item.job_id}">Save</button>
+              <button type="button" class="btn btn-ghost btn-sm" data-edit-cancel="${item.job_id}">Cancel</button>
+            </div>
+          </div>
+        ` : ""}
+        ${isDeleting ? `
+          <div class="history-confirm-row">
+            <p>Delete this conversion and its MP3 permanently?</p>
+            <div class="history-row-btns">
+              <button type="button" class="btn btn-danger btn-sm" data-del-confirm="${item.job_id}">Yes, Delete</button>
+              <button type="button" class="btn btn-ghost btn-sm" data-del-cancel="${item.job_id}">Cancel</button>
+            </div>
+          </div>
+        ` : ""}
       `;
+
       card.querySelector(`[data-open="${item.job_id}"]`).addEventListener("click", async () => {
-        const r = await fetch(`/api/jobs/${item.job_id}`);
-        const j = await r.json();
+        const r = await apiFetch(`/api/jobs/${item.job_id}`);
+        const j = await parseJsonSafe(r, "Could not open conversion.");
         if (j.result) {
           closeDrawer();
           openReader(j.result);
         }
       });
-      card.querySelector(`[data-del="${item.job_id}"]`).addEventListener("click", async () => {
-        await fetch(`/api/history/${item.job_id}`, { method: "DELETE" });
+
+      card.querySelector(`[data-edit="${item.job_id}"]`).addEventListener("click", () => {
+        state.deletingJobId = null;
+        state.editingJobId = isEditing ? null : item.job_id;
         loadHistory();
       });
+
+      card.querySelector(`[data-del-ask="${item.job_id}"]`).addEventListener("click", () => {
+        state.editingJobId = null;
+        state.deletingJobId = isDeleting ? null : item.job_id;
+        loadHistory();
+      });
+
+      if (isEditing) {
+        const inp = card.querySelector(`[data-edit-input="${item.job_id}"]`);
+        setTimeout(() => inp?.focus(), 20);
+        card.querySelector(`[data-edit-cancel="${item.job_id}"]`).addEventListener("click", () => {
+          state.editingJobId = null;
+          loadHistory();
+        });
+        card.querySelector(`[data-edit-save="${item.job_id}"]`).addEventListener("click", async () => {
+          const newTitle = inp.value.trim();
+          if (!newTitle) return showToast("Title cannot be empty.");
+          const r = await apiFetch(`/api/history/${item.job_id}`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ title: newTitle }),
+          });
+          const updated = await parseJsonSafe(r, "Could not update title.");
+          if (!r.ok) return showToast(updated.detail || "Could not update title.");
+          state.editingJobId = null;
+          if (state.result && state.result.job_id === item.job_id) {
+            state.result.title = updated.item.title;
+            state.result.download_name = updated.item.download_name;
+            $("reader-title").textContent = updated.item.title;
+            $("top-download-mp3").download = updated.item.download_name;
+            $("bar-download-mp3").download = updated.item.download_name;
+          }
+          showToast("History updated.");
+          loadHistory();
+        });
+      }
+
+      if (isDeleting) {
+        card.querySelector(`[data-del-cancel="${item.job_id}"]`).addEventListener("click", () => {
+          state.deletingJobId = null;
+          loadHistory();
+        });
+        card.querySelector(`[data-del-confirm="${item.job_id}"]`).addEventListener("click", async () => {
+          const r = await apiFetch(`/api/history/${item.job_id}`, { method: "DELETE" });
+          if (!r.ok) return showToast("Could not delete item.");
+          state.deletingJobId = null;
+          if (state.result && state.result.job_id === item.job_id) {
+            backToStudio();
+          }
+          showToast("Deleted from your library.");
+          loadHistory();
+        });
+      }
+
       list.appendChild(card);
     }
   } catch {
-    // Ignore silently
+    // ignore silently
   }
 }
 
-function escapeHtml(s) {
-  return String(s || "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-}
-
 function openDrawer() {
+  if (!state.user) return;
+  state.editingJobId = null;
+  state.deletingJobId = null;
   loadHistory();
   $("drawer-backdrop").hidden = false;
   $("history-drawer").hidden = false;
@@ -725,6 +1045,25 @@ function init() {
   document.querySelectorAll(".theme-btn").forEach((btn) => {
     btn.addEventListener("click", () => applyTheme(btn.dataset.themeChoice));
   });
+
+  // Auth events
+  $("auth-tab-email").addEventListener("click", () => setAuthMethod("email"));
+  $("auth-tab-phone").addEventListener("click", () => setAuthMethod("phone"));
+  $("send-otp-btn").addEventListener("click", handleSendOtp);
+  $("verify-otp-btn").addEventListener("click", handleVerifyOtp);
+  $("resend-otp-btn").addEventListener("click", handleSendOtp);
+  $("change-identifier-btn").addEventListener("click", () => {
+    clearInterval(state.resendTimer);
+    $("auth-step-verify").hidden = true;
+    $("auth-step-request").hidden = false;
+    $("demo-otp-box").hidden = true;
+    setAuthError("");
+  });
+  $("auth-email-input").addEventListener("keydown", (e) => { if (e.key === "Enter") handleSendOtp(); });
+  $("auth-phone-input").addEventListener("keydown", (e) => { if (e.key === "Enter") handleSendOtp(); });
+  $("otp-code-input").addEventListener("keydown", (e) => { if (e.key === "Enter") handleVerifyOtp(); });
+  $("logout-btn").addEventListener("click", handleLogout);
+  $("user-pill-btn").addEventListener("click", openDrawer);
 
   $("brand-home-btn").addEventListener("click", backToStudio);
   $("back-to-studio-btn").addEventListener("click", backToStudio);
@@ -778,7 +1117,6 @@ function init() {
 
   $("translate-checkbox").addEventListener("change", updateConvertButton);
 
-  // Speed selector in studio
   document.querySelectorAll(".speed-pill").forEach((pill) => {
     pill.addEventListener("click", () => {
       state.speed = parseFloat(pill.dataset.speed);
@@ -788,7 +1126,6 @@ function init() {
 
   $("convert-btn").addEventListener("click", startConversion);
 
-  // Reader display modes & font size
   document.querySelectorAll("[data-display-mode]").forEach((btn) => {
     btn.addEventListener("click", () => {
       state.displayMode = btn.dataset.displayMode;
@@ -805,7 +1142,7 @@ function init() {
     $("reading-content").style.setProperty("--reader-font-size", `${state.fontSizeRem}rem`);
   });
 
-  // Audio Player controls
+  // Audio player
   const audio = $("audio-el");
   $("play-pause-btn").addEventListener("click", () => {
     if (audio.paused) audio.play().catch(() => {});
@@ -851,21 +1188,18 @@ function init() {
     $("time-current").textContent = fmtTime(audio.currentTime);
     $("seek-slider").value = audio.currentTime;
   });
-
   $("live-speed-btn").addEventListener("click", () => {
     const cur = SPEEDS.indexOf(audio.playbackRate);
     const next = SPEEDS[(cur + 1) % SPEEDS.length];
     audio.playbackRate = next;
     $("live-speed-btn").textContent = `${next}×`;
   });
-
   $("autoscroll-btn").addEventListener("click", () => {
     state.autoScroll = !state.autoScroll;
     $("autoscroll-btn").classList.toggle("active-toggle", state.autoScroll);
     showToast(state.autoScroll ? "Auto-scroll enabled" : "Auto-scroll paused");
   });
 
-  // Spacebar play/pause when inside Reader view
   document.addEventListener("keydown", (e) => {
     if ($("reader-view").hidden) return;
     if (["INPUT", "TEXTAREA", "SELECT", "BUTTON"].includes(document.activeElement?.tagName)) return;
@@ -876,8 +1210,7 @@ function init() {
     }
   });
 
-  loadLanguages();
-  loadHistory();
+  bootstrapAuth();
 }
 
 document.addEventListener("DOMContentLoaded", init);
