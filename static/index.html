@@ -1,0 +1,327 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="paper">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#b84a27" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-title" content="VaniRead" />
+  <title>VaniRead — PDF to MP3 Audio Converter &amp; Translator for Indian Languages</title>
+  <meta name="description" content="Convert any PDF into natural MP3 audio with live word-by-word highlighting and instant translation across all 22 Indian languages including Kannada, Hindi, Tamil, Telugu, Malayalam, Bengali, Marathi, Gujarati, and Punjabi." />
+  <link rel="manifest" href="/static/manifest.json" />
+  <link rel="apple-touch-icon" href="/static/icon.svg" />
+  <link rel="icon" type="image/svg+xml" href="/static/icon.svg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,500;0,6..72,600;1,6..72,400&family=Noto+Nastaliq+Urdu:wght@400;600&family=Noto+Sans+Bengali:wght@400;600&family=Noto+Sans+Devanagari:wght@400;600&family=Noto+Sans+Gujarati:wght@400;600&family=Noto+Sans+Gurmukhi:wght@400;600&family=Noto+Sans+Kannada:wght@400;600&family=Noto+Sans+Malayalam:wght@400;600&family=Noto+Sans+Meetei+Mayek:wght@400;600&family=Noto+Sans+Ol+Chiki:wght@400;600&family=Noto+Sans+Oriya:wght@400;600&family=Noto+Sans+Tamil:wght@400;600&family=Noto+Sans+Telugu:wght@400;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <!-- Header -->
+  <header class="topbar" id="topbar">
+    <div class="topbar-inner">
+      <button class="brand" id="brand-home-btn" type="button" aria-label="VaniRead home">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 28 28" width="24" height="24" fill="none">
+            <rect x="2" y="2" width="24" height="24" rx="7" fill="currentColor" opacity="0.14"/>
+            <path d="M8.5 14v-2.2M12 17.2v-6.4M15.5 18.8V9.2M19 15.8v-3.6" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>
+          </svg>
+        </span>
+        <span class="brand-text">VaniRead</span>
+        <span class="brand-tag">PDF to Audio</span>
+      </button>
+
+      <div class="topbar-actions">
+        <div class="theme-group" role="group" aria-label="Reading theme">
+          <button type="button" class="theme-btn active" data-theme-choice="paper" title="Paper light theme">Paper</button>
+          <button type="button" class="theme-btn" data-theme-choice="sepia" title="Warm sepia theme">Sepia</button>
+          <button type="button" class="theme-btn" data-theme-choice="night" title="Night dark theme">Night</button>
+        </div>
+
+        <button type="button" class="btn btn-ghost" id="open-history-btn" aria-label="Open saved audio library">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/>
+          </svg>
+          <span>Library</span>
+          <span class="count-badge" id="history-count">0</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="main-shell">
+    <!-- STUDIO VIEW: Upload & Language Settings -->
+    <section class="studio-view" id="studio-view" aria-label="Convert PDF to MP3 audio">
+      <div class="studio-hero">
+        <h1 class="hero-title">Listen to any PDF in your language</h1>
+        <p class="hero-subtitle">Upload a document, pick any of India's 22 scheduled languages or global languages, translate automatically, and follow every spoken word highlighted in sync.</p>
+      </div>
+
+      <div class="studio-grid">
+        <!-- Step 1: Document Source -->
+        <section class="surface-card" id="source-card" aria-labelledby="step1-heading">
+          <div class="card-header">
+            <div class="step-label">
+              <span class="step-num">1</span>
+              <h2 id="step1-heading">Add your PDF or text</h2>
+            </div>
+            <div class="segmented" role="tablist" aria-label="Input mode">
+              <button type="button" class="seg-btn active" id="tab-pdf" role="tab" aria-selected="true">Upload PDF</button>
+              <button type="button" class="seg-btn" id="tab-text" role="tab" aria-selected="false">Paste Text</button>
+            </div>
+          </div>
+
+          <!-- PDF Mode -->
+          <div id="panel-pdf">
+            <div class="dropzone" id="dropzone" role="button" tabindex="0" aria-label="Upload PDF file">
+              <input type="file" id="pdf-file-input" accept=".pdf,application/pdf" hidden />
+              <div class="dropzone-icon" aria-hidden="true">
+                <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
+                  <polyline points="14 2 14 8 20 8"/>
+                  <path d="M12 18v-6"/>
+                  <polyline points="9.5 14.5 12 12 14.5 14.5"/>
+                </svg>
+              </div>
+              <p class="dropzone-title">Drop your PDF here, or <span class="link-accent">browse files</span></p>
+              <p class="dropzone-hint">Supports English, Kannada, Hindi, Tamil, Telugu &amp; all Unicode PDFs · Up to 25 MB</p>
+            </div>
+
+            <div class="sample-row">
+              <span class="sample-label">Want to try right away?</span>
+              <button type="button" class="btn btn-soft" id="load-sample-btn">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <polygon points="5 3 19 12 5 21 5 3"/>
+                </svg>
+                <span>Load Sample English Story</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- Paste Text Mode -->
+          <div id="panel-text" hidden>
+            <label class="field-label" for="paste-title">Title</label>
+            <input type="text" id="paste-title" class="text-input" placeholder="e.g. Morning Article or Chapter Notes" maxlength="120" />
+            <label class="field-label" for="paste-body">Text to translate &amp; read aloud</label>
+            <textarea id="paste-body" class="text-area" rows="7" placeholder="Paste any English or Indian-language paragraph here…"></textarea>
+            <button type="button" class="btn btn-secondary" id="use-text-btn">Use This Text</button>
+          </div>
+
+          <!-- Loaded Document Card -->
+          <div class="doc-ready" id="doc-ready" hidden>
+            <div class="doc-ready-top">
+              <div class="doc-icon" aria-hidden="true">PDF</div>
+              <div class="doc-meta">
+                <h3 id="doc-title">Document title</h3>
+                <p id="doc-stats">2 pages · 240 words · Detected: English</p>
+              </div>
+              <button type="button" class="btn btn-ghost btn-sm" id="change-doc-btn">Change</button>
+            </div>
+            <p class="doc-preview" id="doc-preview"></p>
+
+            <div class="page-range-row" id="page-range-row">
+              <span class="range-title">Pages to convert</span>
+              <div class="range-inputs">
+                <label class="range-label">From <input type="number" id="page-from" min="1" value="1" class="num-input" /></label>
+                <span class="range-sep">to</span>
+                <label class="range-label">To <input type="number" id="page-to" min="1" value="1" class="num-input" /></label>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Step 2: Language, Voice & Convert -->
+        <section class="surface-card" id="settings-card" aria-labelledby="step2-heading">
+          <div class="card-header">
+            <div class="step-label">
+              <span class="step-num">2</span>
+              <h2 id="step2-heading">Choose language &amp; voice</h2>
+            </div>
+            <span class="lang-count-hint">All 22 Indian + Global</span>
+          </div>
+
+          <!-- Popular Quick Picks -->
+          <div class="quick-langs" id="quick-langs" role="group" aria-label="Popular Indian languages"></div>
+
+          <!-- Full Searchable Language Selector -->
+          <div class="field-group">
+            <label class="field-label" for="lang-search-btn">Selected listening language</label>
+            <button type="button" class="lang-picker-trigger" id="lang-search-btn" aria-haspopup="listbox" aria-expanded="false">
+              <span class="picker-main">
+                <span class="picker-native" id="selected-native">ಕನ್ನಡ</span>
+                <span class="picker-name" id="selected-name">Kannada</span>
+                <span class="quality-badge" id="selected-badge">Neural Voice</span>
+              </span>
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <polyline points="6 9 12 15 18 9"/>
+              </svg>
+            </button>
+
+            <div class="lang-dropdown" id="lang-dropdown" hidden>
+              <div class="dropdown-search-wrap">
+                <input type="text" id="lang-search-input" class="dropdown-search" placeholder="Search Kannada, Hindi, Tamil, Odia, Santali, French…" autocomplete="off" />
+              </div>
+              <div class="lang-list" id="lang-list" role="listbox" aria-label="All supported languages"></div>
+            </div>
+          </div>
+
+          <!-- Translate toggle & status note -->
+          <div class="translate-banner" id="translate-banner">
+            <label class="toggle-row" for="translate-checkbox">
+              <input type="checkbox" id="translate-checkbox" checked />
+              <span class="toggle-copy">
+                <strong id="translate-headline">Auto-translate to Kannada</strong>
+                <span id="translate-sub">Upload an English PDF and hear it translated &amp; spoken in Kannada.</span>
+              </span>
+            </label>
+          </div>
+
+          <!-- Voice & Speed -->
+          <div class="two-col-controls">
+            <div class="field-group">
+              <label class="field-label" for="voice-select">Voice</label>
+              <select id="voice-select" class="select-input"></select>
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="speed-group">Reading speed</label>
+              <div class="speed-pills" id="speed-group" role="group" aria-label="Audio speed">
+                <button type="button" class="speed-pill" data-speed="0.75">0.75×</button>
+                <button type="button" class="speed-pill active" data-speed="1">1×</button>
+                <button type="button" class="speed-pill" data-speed="1.25">1.25×</button>
+                <button type="button" class="speed-pill" data-speed="1.5">1.5×</button>
+              </div>
+            </div>
+          </div>
+
+          <p class="voice-note" id="voice-note">Studio-quality Kannada neural voices with exact word highlighting.</p>
+
+          <!-- Convert Action -->
+          <button type="button" class="btn btn-primary btn-convert" id="convert-btn" disabled>
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M9 18V5l12-2v13"/>
+              <circle cx="6" cy="18" r="3"/>
+              <circle cx="18" cy="16" r="3"/>
+            </svg>
+            <span id="convert-btn-label">Upload a PDF to Convert</span>
+          </button>
+
+          <!-- Progress State -->
+          <div class="progress-panel" id="progress-panel" hidden aria-live="polite">
+            <div class="progress-top">
+              <span class="progress-stage" id="progress-stage">Preparing document…</span>
+              <span class="progress-pct" id="progress-pct">5%</span>
+            </div>
+            <div class="progress-track">
+              <div class="progress-fill" id="progress-fill" style="width: 5%"></div>
+            </div>
+          </div>
+
+          <!-- Inline Error -->
+          <div class="error-box" id="error-box" hidden role="alert"></div>
+        </section>
+      </div>
+    </section>
+
+    <!-- READER VIEW: Word-Synced Highlighting & Audio Controls -->
+    <section class="reader-view" id="reader-view" hidden aria-label="Word-synced audio reader">
+      <div class="reader-toolbar">
+        <div class="reader-toolbar-left">
+          <button type="button" class="btn btn-ghost btn-sm" id="back-to-studio-btn">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <line x1="19" y1="12" x2="5" y2="12"/>
+              <polyline points="12 19 5 12 12 5"/>
+            </svg>
+            <span>New</span>
+          </button>
+          <div class="reader-title-group">
+            <h2 id="reader-title">Story Title</h2>
+            <p class="reader-subtitle" id="reader-meta">English → Kannada · Sapna · 120 words</p>
+          </div>
+        </div>
+
+        <div class="reader-toolbar-right">
+          <div class="segmented" id="display-mode-group" role="group" aria-label="Text display mode">
+            <button type="button" class="seg-btn active" data-display-mode="translated">Audio Text</button>
+            <button type="button" class="seg-btn" data-display-mode="side">Side by Side</button>
+            <button type="button" class="seg-btn" data-display-mode="original">Original</button>
+          </div>
+
+          <div class="font-controls" role="group" aria-label="Text size">
+            <button type="button" class="icon-btn" id="font-dec-btn" title="Decrease font size" aria-label="Decrease font size">A−</button>
+            <button type="button" class="icon-btn" id="font-inc-btn" title="Increase font size" aria-label="Increase font size">A+</button>
+          </div>
+
+          <a class="btn btn-primary btn-sm" id="top-download-mp3" href="#" download>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+              <polyline points="7 10 12 15 17 10"/>
+              <line x1="12" y1="15" x2="12" y2="3"/>
+            </svg>
+            <span>Download MP3</span>
+          </a>
+
+          <a class="btn btn-secondary btn-sm" id="top-download-srt" href="#" download title="Download synced SRT subtitles">SRT</a>
+        </div>
+      </div>
+
+      <div class="reader-tip" id="reader-tip">
+        <span>Tip: Click any word to jump straight to that moment in the audio. Press <kbd>Space</kbd> to play or pause.</span>
+        <span class="voice-chip" id="reader-voice-chip">Neural Voice</span>
+      </div>
+
+      <article class="reading-sheet" id="reading-sheet">
+        <div id="reading-content" class="reading-content"></div>
+      </article>
+    </section>
+  </main>
+
+  <!-- Sticky Bottom Audio Player -->
+  <footer class="player-bar" id="player-bar" hidden aria-label="Audio playback controls">
+    <audio id="audio-el" preload="auto"></audio>
+    <div class="player-inner">
+      <div class="player-transport">
+        <button type="button" class="icon-btn" id="skip-back-btn" title="Back 10 seconds" aria-label="Skip back 10 seconds">−10s</button>
+        <button type="button" class="play-btn" id="play-pause-btn" aria-label="Play audio">
+          <svg id="play-icon" width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <polygon points="6 4 20 12 6 20 6 4"/>
+          </svg>
+          <svg id="pause-icon" width="20" height="20" viewBox="0 0 24 24" fill="currentColor" hidden aria-hidden="true">
+            <rect x="6" y="4" width="4" height="16" rx="1"/>
+            <rect x="14" y="4" width="4" height="16" rx="1"/>
+          </svg>
+        </button>
+        <button type="button" class="icon-btn" id="skip-fwd-btn" title="Forward 10 seconds" aria-label="Skip forward 10 seconds">+10s</button>
+      </div>
+
+      <div class="player-timeline">
+        <span class="time-label" id="time-current">0:00</span>
+        <input type="range" id="seek-slider" class="seek-slider" min="0" max="100" step="0.05" value="0" aria-label="Audio timeline" />
+        <span class="time-label" id="time-total">0:00</span>
+      </div>
+
+      <div class="player-extras">
+        <button type="button" class="btn btn-ghost btn-sm" id="live-speed-btn" title="Change playback speed">1×</button>
+        <button type="button" class="btn btn-ghost btn-sm active-toggle" id="autoscroll-btn" title="Auto-scroll to spoken word">Follow</button>
+        <a class="btn btn-secondary btn-sm" id="bar-download-mp3" href="#" download>MP3</a>
+      </div>
+    </div>
+  </footer>
+
+  <!-- Library Slide-Over Drawer -->
+  <div class="drawer-backdrop" id="drawer-backdrop" hidden></div>
+  <aside class="drawer" id="history-drawer" hidden aria-label="Saved audio library">
+    <div class="drawer-header">
+      <h2>Saved Library</h2>
+      <button type="button" class="icon-btn" id="close-history-btn" aria-label="Close library">✕</button>
+    </div>
+    <p class="drawer-sub">Re-open past conversions to read along or download their MP3 files anytime.</p>
+    <div class="history-list" id="history-list"></div>
+  </aside>
+
+  <!-- Toast -->
+  <div class="toast" id="toast" hidden role="status" aria-live="polite"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

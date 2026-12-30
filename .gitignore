@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.env
+.DS_Store
+data/audio/
+data/docs/
+data/jobs/
+data/history.json
+data/sample_misty_hills.pdf
